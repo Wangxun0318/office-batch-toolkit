@@ -1,0 +1,388 @@
+"""附录 C 验收测试用例全覆盖脚本 (T-01 至 T-10) + 扩展边界用例。
+
+运行方式：
+    .venv\\Scripts\\python.exe -m unittest tests/test_acceptance.py -v
+"""
+
+from __future__ import annotations
+
+import csv
+import shutil
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+import openpyxl
+from PIL import Image
+from pypdf import PdfReader, PdfWriter
+
+from office_batch_toolkit.excel_tools import merge_excels, split_excel
+from office_batch_toolkit.file_tools import (
+    apply_rename,
+    find_rename_conflicts,
+    plan_rename,
+    resize_images,
+)
+from office_batch_toolkit.pdf_tools import merge_pdfs, split_pdf
+
+
+def _create_blank_pdf(path: Path, num_pages: int, password: str | None = None) -> None:
+    writer = PdfWriter()
+    for _ in range(num_pages):
+        writer.add_blank_page(width=595, height=842)
+    if password:
+        writer.encrypt(user_password=password, algorithm="RC4-128")
+    with open(path, "wb") as f:
+        writer.write(f)
+    writer.close()
+
+
+def _create_test_image(
+    path: Path,
+    size: tuple[int, int],
+    color: tuple[int, int, int] = (40, 120, 180),
+    exif_orientation: int | None = None,
+    quality: int = 95,
+) -> None:
+    # 绘制带渐变条纹的图片，便于验证压缩体积下降与 EXIF 方向校正
+    w, h = size
+    img = Image.new("RGB", (w, h), color)
+    px = img.load()
+    for y in range(0, h, 8):
+        for x in range(0, w, 8):
+            px[x, y] = ((x * 7) % 256, (y * 11) % 256, (x + y) % 256)
+    save_kwargs = {}
+    if path.suffix.lower() in (".jpg", ".jpeg"):
+        save_kwargs["quality"] = quality
+        if exif_orientation is not None:
+            exif = img.getexif()
+            exif[274] = exif_orientation  # 274 = Orientation
+            save_kwargs["exif"] = exif.tobytes()
+    img.save(path, **save_kwargs)
+
+
+class AcceptanceTestSuite(unittest.TestCase):
+    def setUp(self) -> None:
+        # T-08：使用含中文、空格与括号的路径作为根目录
+        self.tmp_root = Path(tempfile.mkdtemp(prefix="办公工具箱测试 (中文 路径)_"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp_root, ignore_errors=True)
+
+    # T-01: 200 行工资表按姓名拆分
+    def test_T01_split_200_rows_payroll_by_name(self) -> None:
+        src = self.tmp_root / "2026年12月工资表.xlsx"
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "工资明细"
+        ws.append(["工号", "姓名", "部门", "基本工资", "实发工资"])
+
+        names = [f"员工{i:02d}" for i in range(1, 41)]  # 40 人，每人 5 行 = 200 行
+        for row_idx in range(200):
+            name = names[row_idx % len(names)]
+            ws.append([f"E{row_idx + 1:04d}", name, "财务部", 8000, 7600])
+        wb.save(src)
+        wb.close()
+
+        out_dir = self.tmp_root / "out_T01"
+        progress_ticks: list[tuple[int, int, str]] = []
+        res = split_excel(src, "工资明细", "姓名", out_dir, lambda c, t, f: progress_ticks.append((c, t, f)))
+
+        self.assertEqual(res["ok"], 40)
+        self.assertEqual(res["failed"], [])
+        self.assertEqual(res["total_data_rows"], 200)
+        self.assertTrue(len(progress_ticks) > 0)
+
+        xlsx_files = list(out_dir.glob("*.xlsx"))
+        self.assertEqual(len(xlsx_files), 40)
+
+        sum_data_rows = 0
+        for f in xlsx_files:
+            wb_out = openpyxl.load_workbook(f, read_only=True)
+            rows = list(wb_out.active.iter_rows(values_only=True))
+            wb_out.close()
+            self.assertEqual(list(rows[0]), ["工号", "姓名", "部门", "基本工资", "实发工资"])
+            sum_data_rows += len(rows) - 1
+        self.assertEqual(sum_data_rows, 200)
+        self.assertTrue((out_dir / "log.txt").exists())
+
+    # T-02: 拆分键含空格、斜杠与空值 + 工资条模式 + CSV GBK 回退
+    def test_T02_split_special_chars_empty_and_csv_gbk(self) -> None:
+        src = self.tmp_root / "部门台账.xlsx"
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["编号", "部门", "金额"])
+        ws.append([1, "研发部 / A组", 100])
+        ws.append([2, "市场:华东*区?", 200])
+        ws.append([3, None, 300])
+        ws.append([4, "   ", 400])
+        wb.save(src)
+        wb.close()
+
+        out_dir = self.tmp_root / "out_T02"
+        res = split_excel(src, None, "部门", out_dir, None, payslip_mode=True)
+        self.assertEqual(res["ok"], 3)
+        self.assertEqual(res["failed"], [])
+
+        names = {p.name for p in out_dir.glob("*.xlsx")}
+        self.assertIn("部门台账_研发部 _ A组.xlsx", names)
+        self.assertIn("部门台账_市场_华东_区_.xlsx", names)
+        self.assertIn("部门台账_空白.xlsx", names)
+
+        # 验证工资条模式在每条数据上方都插入了表头
+        wb_blank = openpyxl.load_workbook(out_dir / "部门台账_空白.xlsx")
+        ws_blank = wb_blank.active
+        self.assertEqual(ws_blank.cell(1, 2).value, "部门")
+        self.assertEqual(ws_blank.cell(2, 3).value, 300)
+        self.assertEqual(ws_blank.cell(4, 2).value, "部门")
+        self.assertEqual(ws_blank.cell(5, 3).value, 400)
+        wb_blank.close()
+
+        # 验证 CSV GBK 自动回退
+        csv_gbk = self.tmp_root / "gbk_数据.csv"
+        with open(csv_gbk, "w", encoding="gbk", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["姓名", "城市"])
+            writer.writerow(["张三", "北京"])
+            writer.writerow(["李四", "上海"])
+        out_csv = self.tmp_root / "out_T02_csv"
+        res_csv = split_excel(csv_gbk, None, "城市", out_csv, None)
+        self.assertEqual(res_csv["ok"], 2)
+        log_text = (out_csv / "log.txt").read_text(encoding="utf-8")
+        self.assertIn("GBK", log_text)
+
+    # T-03: 合并 3 份同表头表 + 1 份异表头表
+    def test_T03_merge_3_same_1_diff_header(self) -> None:
+        files: list[Path] = []
+        for i in range(1, 4):
+            p = self.tmp_root / f"分表_{i}.xlsx"
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.append(["工号", "姓名", "实发"])
+            ws.append([f"A{i}1", f"员工{i}A", 5000 + i])
+            ws.append([f"A{i}2", f"员工{i}B", 6000 + i])
+            wb.save(p)
+            wb.close()
+            files.append(p)
+
+        diff = self.tmp_root / "异表头_分表.xlsx"
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["工号", "姓名", "补贴"])  # 缺少 实发，多余 补贴
+        ws.append(["X1", "异常员工", 999])
+        wb.save(diff)
+        wb.close()
+        files.append(diff)
+
+        out_dir = self.tmp_root / "out_T03"
+        res = merge_excels(files, out_dir, True, None)
+
+        self.assertEqual(res["ok"], 3)
+        self.assertEqual(len(res["failed"]), 1)
+        self.assertEqual(res["failed"][0][0], "异表头_分表.xlsx")
+        self.assertIn("表头不一致", res["failed"][0][1])
+        self.assertEqual(res["total_rows"], 6)
+
+        merged_file = Path(res["output_file"])
+        wb_m = openpyxl.load_workbook(merged_file)
+        ws_m = wb_m.active
+        self.assertEqual(ws_m.freeze_panes, "A2")
+        self.assertTrue(ws_m.cell(1, 1).font.bold)
+        self.assertEqual([ws_m.cell(1, c).value for c in range(1, 5)], ["工号", "姓名", "实发", "来源文件"])
+        self.assertEqual(ws_m.max_row, 7)  # 1 header + 6 data
+        wb_m.close()
+
+        log_text = (out_dir / "log.txt").read_text(encoding="utf-8")
+        self.assertIn("缺少列：实发", log_text)
+        self.assertIn("多余列：补贴", log_text)
+
+    # T-04: 合并 5 个 PDF（含 1 个加密）
+    def test_T04_merge_5_pdfs_with_1_encrypted(self) -> None:
+        pdfs: list[Path] = []
+        for i, pages in enumerate([2, 3, 1, 4], start=1):
+            p = self.tmp_root / f"合同_{i}.pdf"
+            _create_blank_pdf(p, pages)
+            pdfs.append(p)
+
+        enc_pdf = self.tmp_root / "加密合同.pdf"
+        _create_blank_pdf(enc_pdf, 5, password="secret")
+        pdfs.insert(2, enc_pdf)  # 放在中间确保不会中断后续合并
+
+        out_dir = self.tmp_root / "out_T04"
+        res = merge_pdfs(pdfs, out_dir, None)
+
+        self.assertEqual(res["ok"], 4)
+        self.assertEqual(res["total_pages"], 10)
+        self.assertEqual(len(res["failed"]), 1)
+        self.assertEqual(res["failed"][0][0], "加密合同.pdf")
+        self.assertIn("加密/损坏", res["failed"][0][1])
+
+        reader = PdfReader(res["output_file"])
+        self.assertEqual(len(reader.pages), 10)
+
+    # T-05: PDF 按 "1-3,5" 拆分与按每 2 页拆分 + 页码越界拦截
+    def test_T05_split_pdf_range_every_n_and_out_of_bounds(self) -> None:
+        src = self.tmp_root / "年度报告.pdf"
+        _create_blank_pdf(src, 7)
+
+        # 按范围 "1-3,5"
+        out_range = self.tmp_root / "out_T05_range"
+        res_r = split_pdf(src, "range", "1-3,5", out_range, None)
+        self.assertEqual(res_r["ok"], 2)
+        self.assertEqual(res_r["failed"], [])
+        f1 = out_range / "年度报告_p1-3.pdf"
+        f2 = out_range / "年度报告_p5-5.pdf"
+        self.assertTrue(f1.exists())
+        self.assertTrue(f2.exists())
+        self.assertEqual(len(PdfReader(f1).pages), 3)
+        self.assertEqual(len(PdfReader(f2).pages), 1)
+
+        # 按每 2 页拆分（7 页 -> 2, 2, 2, 1）
+        out_n = self.tmp_root / "out_T05_every_n"
+        res_n = split_pdf(src, "every_n", 2, out_n, None)
+        self.assertEqual(res_n["ok"], 4)
+        expected = [
+            ("年度报告_p1-2.pdf", 2),
+            ("年度报告_p3-4.pdf", 2),
+            ("年度报告_p5-6.pdf", 2),
+            ("年度报告_p7-7.pdf", 1),
+        ]
+        for fname, cnt in expected:
+            fp = out_n / fname
+            self.assertTrue(fp.exists(), f"missing {fname}")
+            self.assertEqual(len(PdfReader(fp).pages), cnt)
+
+        # 页码越界应先报错不执行
+        out_oob = self.tmp_root / "out_T05_oob"
+        res_oob = split_pdf(src, "range", "1-3,9", out_oob, None)
+        self.assertEqual(res_oob["ok"], 0)
+        self.assertEqual(len(res_oob["failed"]), 1)
+        self.assertIn("1 至 7", res_oob["failed"][0][1])
+        self.assertEqual(list(out_oob.glob("*.pdf")), [])
+
+    # T-06: 100 个文件批量加前缀 + 序号重命名
+    def test_T06_batch_rename_100_files(self) -> None:
+        src_dir = self.tmp_root / "原始作业"
+        src_dir.mkdir()
+        src_files: list[Path] = []
+        for i in range(1, 101):
+            p = src_dir / f"doc_{i}.TXT"
+            p.write_text(f"content {i}", encoding="utf-8")
+            src_files.append(p)
+
+        rules = {
+            "prefix": "语文作业_",
+            "suffix": "",
+            "find": "doc_",
+            "replace": "学生",
+            "use_seq": True,
+            "seq_start": 1,
+            "seq_digits": 3,
+            "seq_pos": "suffix",
+            "ext_case": "lower",
+        }
+        plan = plan_rename(src_files, rules)
+        self.assertEqual(len(plan), 100)
+        self.assertEqual(find_rename_conflicts(plan), {})
+
+        out_dir = self.tmp_root / "out_T06"
+        res = apply_rename(plan, out_dir, in_place=False)
+        self.assertEqual(res["ok"], 100)
+        self.assertEqual(res["failed"], [])
+
+        # 原文件全部完好未改动
+        for p in src_files:
+            self.assertTrue(p.exists())
+
+        # 新名全部符合预览
+        for _, expected_name in plan:
+            self.assertTrue((out_dir / expected_name).exists(), f"missing {expected_name}")
+        self.assertTrue((out_dir / "语文作业_学生1_001.txt").exists())
+        self.assertTrue((out_dir / "语文作业_学生100_100.txt").exists())
+
+    # T-07: 50 张手机照片压缩（含竖拍 EXIF 校正与损坏图 1 张）
+    def test_T07_compress_50_photos_with_portrait_and_broken(self) -> None:
+        img_dir = self.tmp_root / "手机照片"
+        img_dir.mkdir()
+        imgs: list[Path] = []
+
+        # 48 张普通大图 (2400x1600)
+        for i in range(1, 49):
+            p = img_dir / f"IMG_{i:03d}.jpg"
+            _create_test_image(p, (2400, 1600), quality=95)
+            imgs.append(p)
+
+        # 1 张竖拍图：原始存储为横图 2400x1600，EXIF Orientation=6 (顺时针旋转 90 度变成竖图 1600x2400)
+        portrait = img_dir / "竖拍照片.jpg"
+        _create_test_image(portrait, (2400, 1600), exif_orientation=6, quality=95)
+        imgs.append(portrait)
+
+        # 1 张损坏图
+        broken = img_dir / "损坏照片.jpg"
+        broken.write_bytes(b"not-a-valid-jpeg-file-data")
+        imgs.append(broken)
+
+        out_dir = self.tmp_root / "out_T07"
+        res = resize_images(imgs, {"mode": "max_edge", "size": 1200}, 75, out_dir, None)
+
+        self.assertEqual(res["ok"], 49)
+        self.assertEqual(len(res["failed"]), 1)
+        self.assertEqual(res["failed"][0][0], "损坏照片.jpg")
+        self.assertLess(res["new_bytes"], res["orig_bytes"])
+
+        # 验证竖拍照片方向校正后高 > 宽，且最长边 == 1200
+        with Image.open(out_dir / "竖拍照片.jpg") as im_out:
+            w, h = im_out.size
+            self.assertEqual((w, h), (800, 1200))
+
+    # T-09: 处理中途点取消
+    def test_T09_cancel_mid_process_preserves_completed(self) -> None:
+        src = self.tmp_root / "待取消测试.xlsx"
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["姓名", "金额"])
+        for i in range(1, 21):
+            ws.append([f"人员{i:02d}", i * 100])
+        wb.save(src)
+        wb.close()
+
+        out_dir = self.tmp_root / "out_T09"
+        cancel_ev = threading.Event()
+
+        def _cb(cur: int, total: int, fname: str) -> None:
+            if cur >= 5:
+                cancel_ev.set()
+
+        res = split_excel(src, None, "姓名", out_dir, _cb, cancel_event=cancel_ev)
+        self.assertTrue(res["cancelled"])
+        self.assertGreaterEqual(res["ok"], 5)
+        self.assertLess(res["ok"], 20)
+        self.assertEqual(len(list(out_dir.glob("*.xlsx"))), res["ok"])
+
+    # T-10: 输出目录已存在同名文件时再跑一次（绝不覆盖，自动追加 _2）
+    def test_T10_no_overwrite_auto_suffix(self) -> None:
+        src = self.tmp_root / "重复运行.pdf"
+        _create_blank_pdf(src, 4)
+
+        out_dir = self.tmp_root / "out_T10"
+        res1 = split_pdf(src, "every_n", 2, out_dir, None)
+        self.assertEqual(res1["ok"], 2)
+        first_file = out_dir / "重复运行_p1-2.pdf"
+        first_mtime = first_file.stat().st_mtime_ns
+
+        # 第二次输出到同一目录
+        res2 = split_pdf(src, "every_n", 2, out_dir, None)
+        self.assertEqual(res2["ok"], 2)
+        second_file = out_dir / "重复运行_p1-2_2.pdf"
+
+        self.assertTrue(first_file.exists())
+        self.assertTrue(second_file.exists())
+        self.assertEqual(first_file.stat().st_mtime_ns, first_mtime)
+
+        log_text = (out_dir / "log.txt").read_text(encoding="utf-8")
+        self.assertIn("输出文件重名，已自动改名为：重复运行_p1-2_2.pdf", log_text)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,432 @@
+"""模块 C：批量重命名 (F-05) 与图片批量压缩改尺寸 (F-06)。"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import uuid
+from pathlib import Path
+from typing import Any, Iterable, Optional
+
+from PIL import Image, ImageOps
+
+from .common import (
+    ProgressCallback,
+    TaskLogger,
+    emit_progress,
+    ensure_output_dir,
+    format_bytes,
+    has_illegal_filename_chars,
+    is_cancelled,
+    make_result,
+    resolve_unique_path,
+)
+
+SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+
+
+def plan_rename(
+    file_list: Iterable[str | os.PathLike[str]],
+    rules: Optional[dict[str, Any]],
+) -> list[tuple[str, str]]:
+    """F-05 预览：仅根据规则计算 (原文件路径, 新文件名) 列表，绝不修改磁盘文件。
+
+    rules 支持字段：
+    - prefix: str          前缀
+    - suffix: str          后缀（扩展名前）
+    - find: str            查找文本
+    - replace: str         替换为文本
+    - use_seq: bool        是否启用序号（若未显式设置但传入 seq_start/seq_digits/seq_pos 则自动启用）
+    - seq_start: int       起始序号，默认 1
+    - seq_digits: int      序号位数，默认 3（如 001）
+    - seq_pos: str         'prefix'（名前）或 'suffix'（名后，默认）
+    - seq_sep: str         序号连接符，默认 '_'
+    - ext_case: str        'keep'（保持）| 'lower'（小写）| 'upper'（大写）
+    """
+    cfg = dict(rules or {})
+    prefix = str(cfg.get("prefix", "") or "")
+    suffix = str(cfg.get("suffix", "") or "")
+    find_text = str(cfg.get("find", "") or "")
+    replace_text = str(cfg.get("replace", "") or "")
+
+    if "use_seq" in cfg:
+        use_seq = bool(cfg["use_seq"])
+    else:
+        use_seq = any(k in cfg for k in ("seq_start", "seq_digits", "seq_pos"))
+
+    try:
+        seq_start = int(cfg.get("seq_start", 1))
+    except (TypeError, ValueError):
+        seq_start = 1
+    try:
+        seq_digits = max(1, int(cfg.get("seq_digits", 3)))
+    except (TypeError, ValueError):
+        seq_digits = 3
+
+    seq_pos_raw = str(cfg.get("seq_pos", "suffix") or "suffix").strip().lower()
+    seq_is_prefix = seq_pos_raw in ("prefix", "before", "front", "名前")
+    seq_sep = str(cfg.get("seq_sep", "_") if cfg.get("seq_sep") is not None else "_")
+    ext_case = str(cfg.get("ext_case", "keep") or "keep").strip().lower()
+
+    plan: list[tuple[str, str]] = []
+    for idx, item in enumerate(file_list):
+        src_str = str(item)
+        p = Path(src_str)
+        stem = p.stem
+        ext = p.suffix
+
+        if find_text:
+            stem = stem.replace(find_text, replace_text)
+
+        stem = f"{prefix}{stem}{suffix}"
+
+        if use_seq:
+            seq_str = str(seq_start + idx).zfill(seq_digits)
+            if seq_is_prefix:
+                stem = f"{seq_str}{seq_sep}{stem}" if stem else seq_str
+            else:
+                stem = f"{stem}{seq_sep}{seq_str}" if stem else seq_str
+
+        if ext_case == "lower":
+            ext = ext.lower()
+        elif ext_case == "upper":
+            ext = ext.upper()
+
+        new_name = f"{stem}{ext}"
+        plan.append((src_str, new_name))
+
+    return plan
+
+
+def find_rename_conflicts(plan: list[tuple[str, str]], in_place: bool = False) -> dict[int, str]:
+    """检测重命名预览计划中的冲突项，返回 {行索引: 冲突原因}。"""
+    conflicts: dict[int, str] = {}
+    seen: dict[tuple[str, str], list[int]] = {}
+
+    for idx, (src_str, new_name) in enumerate(plan):
+        if not new_name or not new_name.strip() or not Path(new_name).stem.strip():
+            conflicts[idx] = "新文件名为空"
+            continue
+        if has_illegal_filename_chars(new_name):
+            conflicts[idx] = "新文件名包含非法字符（\\ / : * ? \" < > |）或保留名"
+            continue
+        # Windows 路径大小写不敏感；原地改名按各自父目录分组判重，复制模式按统一输出目录判重
+        scope = str(Path(src_str).parent).lower() if in_place else "__out__"
+        key = (scope, new_name.lower())
+        seen.setdefault(key, []).append(idx)
+
+    for indices in seen.values():
+        if len(indices) > 1:
+            for idx in indices:
+                conflicts[idx] = "与列表内其他文件新名重复"
+
+    return conflicts
+
+
+def apply_rename(
+    plan: list[tuple[str, str]],
+    out_dir: Optional[str | os.PathLike[str]],
+    in_place: bool = False,
+    progress_cb: ProgressCallback = None,
+    cancel_event: Any = None,
+) -> dict[str, Any]:
+    """F-05 执行：默认复制到输出文件夹并改名（绝不碰原文件）；in_place=True 时才原地改名。
+
+    参数签名严格兼容需求文档第 6 节：
+    apply_rename(plan, out_dir, in_place=False) -> dict
+    """
+    items = list(plan)
+    fallback = items[0][0] if items else None
+    if in_place:
+        # 原地改名模式：日志保存到用户指定 out_dir 或首个源文件同级目录
+        if out_dir and str(out_dir).strip():
+            resolved_out_dir = ensure_output_dir(out_dir, fallback_source=fallback)
+        elif fallback:
+            resolved_out_dir = str(Path(fallback).expanduser().resolve().parent)
+        else:
+            resolved_out_dir = str(Path.cwd())
+    else:
+        resolved_out_dir = ensure_output_dir(out_dir, fallback_source=fallback)
+
+    mode_label = "批量重命名（原地改名）" if in_place else "批量重命名（复制到新文件夹）"
+    logger = TaskLogger(resolved_out_dir, mode_label)
+    logger.info(f"待处理文件数：{len(items)} | 模式：{'原地改名' if in_place else '复制到输出文件夹'}")
+
+    failed: list[tuple[str, str]] = []
+    conflicts: list[tuple[str, str]] = []
+    output_files: list[str] = []
+
+    if not items:
+        failed.append(("任务参数", "没有可重命名的文件，请先添加文件并预览"))
+        log_file = logger.finish(0, failed)
+        return make_result(0, failed, resolved_out_dir, conflicts=conflicts, log_file=log_file)
+
+    total = len(items)
+    ok_count = 0
+    cancelled = False
+
+    for idx, (src_str, new_name) in enumerate(items, start=1):
+        src_path = Path(src_str)
+        orig_name = src_path.name or src_str
+
+        if is_cancelled(cancel_event):
+            cancelled = True
+            logger.warn(f"用户取消了重命名任务，已完成 {ok_count}/{total} 个文件。")
+            break
+
+        emit_progress(progress_cb, idx - 1, total, orig_name)
+
+        if not src_path.exists() or not src_path.is_file():
+            reason = "源文件不存在或已被移动"
+            logger.warn(f"跳过 {orig_name}：{reason}")
+            failed.append((orig_name, reason))
+            emit_progress(progress_cb, idx, total, orig_name)
+            continue
+
+        if has_illegal_filename_chars(new_name):
+            reason = f"目标文件名「{new_name}」包含非法字符或为系统保留名"
+            logger.warn(f"跳过 {orig_name}：{reason}")
+            failed.append((orig_name, reason))
+            emit_progress(progress_cb, idx, total, orig_name)
+            continue
+
+        try:
+            if not in_place:
+                desired_path = Path(resolved_out_dir) / new_name
+                final_path, renamed_conflict = resolve_unique_path(desired_path, logger=logger)
+                shutil.copy2(str(src_path), final_path)
+                if renamed_conflict:
+                    conflicts.append((new_name, Path(final_path).name))
+                output_files.append(final_path)
+                ok_count += 1
+                logger.info(f"已复制改名：{orig_name} -> {Path(final_path).name}")
+            else:
+                parent_dir = src_path.parent
+                desired_path = parent_dir / new_name
+                if src_path.name == new_name:
+                    output_files.append(str(src_path))
+                    ok_count += 1
+                    logger.info(f"文件名未变化，跳过：{orig_name}")
+                elif src_path.name.lower() == new_name.lower():
+                    # Windows 仅改变大小写时需经临时文件名中转
+                    tmp_path = parent_dir / f".__tmp_rename_{uuid.uuid4().hex}{src_path.suffix}"
+                    os.rename(str(src_path), str(tmp_path))
+                    os.rename(str(tmp_path), str(desired_path))
+                    output_files.append(str(desired_path))
+                    ok_count += 1
+                    logger.info(f"已原地改名（大小写）：{orig_name} -> {new_name}")
+                else:
+                    final_path, renamed_conflict = resolve_unique_path(desired_path, logger=logger)
+                    os.rename(str(src_path), final_path)
+                    if renamed_conflict:
+                        conflicts.append((new_name, Path(final_path).name))
+                    output_files.append(final_path)
+                    ok_count += 1
+                    logger.info(f"已原地改名：{orig_name} -> {Path(final_path).name}")
+        except PermissionError as exc:
+            reason = "文件正被其他程序占用或无写入权限"
+            logger.error(f"{orig_name} -> {reason}", exc)
+            failed.append((orig_name, reason))
+        except Exception as exc:
+            reason = f"重命名失败：{exc}"
+            logger.error(f"{orig_name} -> {reason}", exc)
+            failed.append((orig_name, reason))
+
+        emit_progress(progress_cb, idx, total, orig_name)
+
+    log_file = logger.finish(ok_count, failed, cancelled=cancelled)
+    return make_result(
+        ok=ok_count,
+        failed=failed,
+        out_dir=resolved_out_dir,
+        output_files=output_files,
+        conflicts=conflicts,
+        cancelled=cancelled,
+        log_file=log_file,
+    )
+
+
+def _has_transparency(img: Image.Image) -> bool:
+    if img.mode in ("RGBA", "LA", "PA"):
+        alpha = img.getchannel("A")
+        min_a, _ = alpha.getextrema()
+        return min_a < 255
+    if img.mode == "P" and "transparency" in img.info:
+        return True
+    return False
+
+
+def _convert_to_rgb_for_jpeg(img: Image.Image) -> Image.Image:
+    """将含透明通道或调色板的图片安全转换为 RGB（白底合成）。"""
+    if img.mode == "RGB":
+        return img
+    if img.mode in ("RGBA", "LA", "PA") or (img.mode == "P" and "transparency" in img.info):
+        rgba = img.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.getchannel("A"))
+        return bg
+    return img.convert("RGB")
+
+
+def _parse_resize_rule(rule: Any, keep_png_alpha_default: bool) -> tuple[str, Optional[int], bool]:
+    """解析图片尺寸规则，返回 (mode, limit_px, keep_png_alpha)。"""
+    if rule is None:
+        return "compress_only", None, keep_png_alpha_default
+    if isinstance(rule, str):
+        return rule.strip().lower(), None, keep_png_alpha_default
+    if isinstance(rule, dict):
+        mode = str(rule.get("mode", "compress_only") or "compress_only").strip().lower()
+        size_val = rule.get("size", rule.get("max_size", rule.get("width")))
+        limit_px: Optional[int] = None
+        if mode in ("max_edge", "max_width"):
+            try:
+                limit_px = int(size_val)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("像素上限必须是正整数（例如 1600）。") from exc
+            if limit_px < 1:
+                raise ValueError("像素上限必须大于等于 1。")
+        elif mode != "compress_only":
+            raise ValueError(f"不支持的尺寸规则：{mode}")
+        keep_png = bool(rule.get("keep_png_alpha", keep_png_alpha_default))
+        return mode, limit_px, keep_png
+    raise ValueError("无效的尺寸规则参数。")
+
+
+def resize_images(
+    src_list: Iterable[str | os.PathLike[str]],
+    rule: Any,
+    quality: int,
+    out_dir: Optional[str | os.PathLike[str]],
+    progress_cb: ProgressCallback = None,
+    *,
+    keep_png_alpha: bool = True,
+    cancel_event: Any = None,
+) -> dict[str, Any]:
+    """F-06：图片批量压缩与改尺寸，自动校正 EXIF 方向，统计压缩前后总字节数。
+
+    参数签名严格兼容需求文档第 6 节：
+    resize_images(src_list, rule, quality, out_dir, progress_cb) -> dict
+    """
+    src_paths = [Path(p) for p in src_list]
+    fallback = src_paths[0] if src_paths else None
+    resolved_out_dir = ensure_output_dir(out_dir, fallback_source=fallback)
+    logger = TaskLogger(resolved_out_dir, "图片批量压缩改尺寸")
+
+    failed: list[tuple[str, str]] = []
+    output_files: list[str] = []
+
+    if not src_paths:
+        failed.append(("任务参数", "请至少选择 1 张图片"))
+        log_file = logger.finish(0, failed)
+        return make_result(0, failed, resolved_out_dir, orig_bytes=0, new_bytes=0, log_file=log_file)
+
+    try:
+        mode, limit_px, keep_png = _parse_resize_rule(rule, keep_png_alpha)
+        jpg_quality = int(quality)
+        if not (1 <= jpg_quality <= 95):
+            raise ValueError("JPG 质量需在 60 至 95 之间。")
+    except ValueError as exc:
+        failed.append(("任务参数", str(exc)))
+        log_file = logger.finish(0, failed)
+        return make_result(0, failed, resolved_out_dir, orig_bytes=0, new_bytes=0, log_file=log_file)
+
+    logger.info(
+        f"待处理图片数：{len(src_paths)} | 规则：{mode} | 像素上限：{limit_px or '不限制'} "
+        f"| JPG 质量：{jpg_quality} | 保留透明 PNG：{keep_png}"
+    )
+
+    total = len(src_paths)
+    ok_count = 0
+    orig_bytes = 0
+    new_bytes = 0
+    cancelled = False
+
+    for idx, src_path in enumerate(src_paths, start=1):
+        fname = src_path.name or str(src_path)
+        if is_cancelled(cancel_event):
+            cancelled = True
+            logger.warn(f"用户取消了图片压缩任务，已完成 {ok_count}/{total} 张。")
+            break
+
+        emit_progress(progress_cb, idx - 1, total, fname)
+
+        if not src_path.exists() or not src_path.is_file():
+            reason = "图片不存在或已被移动"
+            logger.warn(f"跳过 {fname}：{reason}")
+            failed.append((fname, reason))
+            emit_progress(progress_cb, idx, total, fname)
+            continue
+
+        ext = src_path.suffix.lower()
+        if ext not in SUPPORTED_IMAGE_EXTS:
+            reason = f"不支持的图片格式（{ext or '无扩展名'}），仅支持 JPG/PNG/BMP/WebP"
+            logger.warn(f"跳过 {fname}：{reason}")
+            failed.append((fname, reason))
+            emit_progress(progress_cb, idx, total, fname)
+            continue
+
+        try:
+            src_size = src_path.stat().st_size
+            with Image.open(src_path) as raw_img:
+                # 强制解码以捕获截断或损坏图片
+                raw_img.load()
+                img = ImageOps.exif_transpose(raw_img)
+
+                w, h = img.size
+                new_size: Optional[tuple[int, int]] = None
+                if mode == "max_edge" and limit_px is not None:
+                    longest = max(w, h)
+                    if longest > limit_px:
+                        scale = limit_px / float(longest)
+                        new_size = (max(1, round(w * scale)), max(1, round(h * scale)))
+                elif mode == "max_width" and limit_px is not None:
+                    if w > limit_px:
+                        scale = limit_px / float(w)
+                        new_size = (limit_px, max(1, round(h * scale)))
+
+                if new_size is not None and new_size != (w, h):
+                    img = img.resize(new_size, Image.Resampling.LANCZOS)
+
+                save_as_png = (ext == ".png") and keep_png and _has_transparency(img)
+                out_ext = ".png" if save_as_png else ".jpg"
+                desired_path = Path(resolved_out_dir) / f"{src_path.stem}{out_ext}"
+                target_path, _ = resolve_unique_path(desired_path, logger=logger)
+
+                if save_as_png:
+                    img.save(target_path, format="PNG", optimize=True)
+                else:
+                    rgb_img = _convert_to_rgb_for_jpeg(img)
+                    rgb_img.save(target_path, format="JPEG", quality=jpg_quality, optimize=True)
+
+            dst_size = Path(target_path).stat().st_size
+            orig_bytes += src_size
+            new_bytes += dst_size
+            ok_count += 1
+            output_files.append(target_path)
+            logger.info(
+                f"已处理 {fname} -> {Path(target_path).name} "
+                f"({format_bytes(src_size)} -> {format_bytes(dst_size)})"
+            )
+        except Exception as exc:
+            reason = "图片已损坏或无法读取，已跳过"
+            logger.error(f"跳过 {fname}：{reason}", exc)
+            failed.append((fname, reason))
+
+        emit_progress(progress_cb, idx, total, fname)
+
+    if ok_count > 0:
+        logger.info(
+            f"图片处理汇总：原总大小 {format_bytes(orig_bytes)} -> 新总大小 {format_bytes(new_bytes)}"
+        )
+
+    log_file = logger.finish(ok_count, failed, cancelled=cancelled)
+    return make_result(
+        ok=ok_count,
+        failed=failed,
+        out_dir=resolved_out_dir,
+        orig_bytes=orig_bytes,
+        new_bytes=new_bytes,
+        output_files=output_files,
+        cancelled=cancelled,
+        log_file=log_file,
+    )

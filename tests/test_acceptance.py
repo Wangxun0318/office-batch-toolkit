@@ -24,8 +24,10 @@ from office_batch_toolkit.excel_tools import merge_excels, split_excel
 from office_batch_toolkit.file_tools import (
     apply_rename,
     find_rename_conflicts,
+    find_rename_warnings,
     plan_rename,
     resize_images,
+    undo_rename,
 )
 from office_batch_toolkit.pdf_tools import merge_pdfs, split_pdf
 
@@ -467,13 +469,21 @@ class AcceptanceTestSuite(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan_rename([f1], {"use_seq": True, "seq_start": 1.5})
 
-        # 复制模式：输出目录已存在同名文件应在预览标红
+        # 复制模式：输出目录已存在同名文件为非阻断提示（允许走 _2 防覆盖），不阻断执行
         (out_dir / "a.txt").write_text("existing", encoding="utf-8")
-        conflicts = find_rename_conflicts([(str(f1), "a.txt")], in_place=False, out_dir=out_dir)
-        self.assertIn(0, conflicts)
-        self.assertIn("输出目录已存在同名文件", conflicts[0])
+        self.assertEqual(find_rename_conflicts([(str(f1), "a.txt")], in_place=False, out_dir=out_dir), {})
+        warnings = find_rename_warnings([(str(f1), "a.txt")], in_place=False, out_dir=out_dir)
+        self.assertIn(0, warnings)
+        self.assertIn("_2", warnings[0])
 
-        # 原地模式：成功时应生成撤销清单 JSON
+        # 原地模式：同目录存在非本批同名文件必须硬阻断
+        other = src_dir / "existing.txt"
+        other.write_text("keep", encoding="utf-8")
+        in_place_conflicts = find_rename_conflicts([(str(f1), "existing.txt")], in_place=True)
+        self.assertIn(0, in_place_conflicts)
+        self.assertIn("同目录已存在同名文件", in_place_conflicts[0])
+
+        # 原地模式：成功时应生成撤销清单 JSON，且 undo_rename 能一键恢复原名
         plan_ok = [(str(f1), "a_new.txt"), (str(f2), "b_new.txt")]
         res_ok = apply_rename(plan_ok, None, in_place=True)
         self.assertEqual(res_ok["ok"], 2)
@@ -481,19 +491,23 @@ class AcceptanceTestSuite(unittest.TestCase):
         undo_data = json.loads(Path(res_ok["undo_file"]).read_text(encoding="utf-8"))
         self.assertEqual(len(undo_data), 2)
 
+        res_undo = undo_rename(res_ok["undo_file"])
+        self.assertEqual(res_undo["ok"], 2)
+        self.assertTrue(f1.exists() and f2.exists())
+        self.assertFalse((src_dir / "a_new.txt").exists())
+
         # 原地模式：中途取消应整体回滚且不残留 .__tmp_rename_*
         cancel_ev = threading.Event()
         cancel_ev.set()
         res_cancel = apply_rename(
-            [(str(src_dir / "a_new.txt"), "x.txt"), (str(src_dir / "b_new.txt"), "y.txt")],
+            [(str(f1), "x.txt"), (str(f2), "y.txt")],
             None,
             in_place=True,
             cancel_event=cancel_ev,
         )
         self.assertTrue(res_cancel["cancelled"])
         self.assertEqual(res_cancel["ok"], 0)
-        self.assertTrue((src_dir / "a_new.txt").exists())
-        self.assertTrue((src_dir / "b_new.txt").exists())
+        self.assertTrue(f1.exists() and f2.exists())
         self.assertEqual(list(src_dir.glob(".__tmp_*")), [])
 
     # 回归测试：Excel 拆分分组上限、合并按列名自动对齐列顺序、分号分隔 CSV
@@ -569,12 +583,16 @@ class AcceptanceTestSuite(unittest.TestCase):
         self.assertEqual(res_c["ok"], 0)
         self.assertEqual(list(out_c.glob("*.pdf")), [])
 
-        # 图片非法字符串规则应报错，不静默降级
+        # 图片非法字符串规则及缺少 mode 的字典规则均应报错，不静默降级
         img_p = self.tmp_root / "sample.jpg"
         _create_test_image(img_p, (400, 300))
         res_img = resize_images([img_p], "max_edge", 85, self.tmp_root / "out_bad_rule", None)
         self.assertEqual(res_img["ok"], 0)
         self.assertEqual(len(res_img["failed"]), 1)
+
+        res_img2 = resize_images([img_p], {"size": 200}, 85, self.tmp_root / "out_bad_dict", None)
+        self.assertEqual(res_img2["ok"], 0)
+        self.assertIn("mode", res_img2["failed"][0][1])
 
 
 if __name__ == "__main__":

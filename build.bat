@@ -27,4 +27,10 @@ if errorlevel 1 (
 echo.
 echo [OK] Build succeeded:
 dir "dist\OfficeBatchToolkit.exe"
+
+powershell -NoProfile -Command "$p='dist\OfficeBatchToolkit.exe'; $mb=[math]::Round((Get-Item $p).Length/1MB,2); $h=(Get-FileHash $p -Algorithm SHA256).Hash.ToLower(); \"$h  OfficeBatchToolkit.exe\" | Out-File 'dist\OfficeBatchToolkit.exe.sha256' -Encoding ascii -NoNewline; Write-Host \"[INFO] Size: $mb MB | SHA256: $h\"; if ($mb -gt 60) { Write-Error \"EXE size ($mb MB) exceeds 60 MB limit.\"; exit 1 }"
+if errorlevel 1 (
+    echo [ERROR] Post-build size/hash check failed.
+    exit /b 1
+)
 endlocal

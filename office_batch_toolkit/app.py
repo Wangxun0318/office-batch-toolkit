@@ -39,8 +39,10 @@ from office_batch_toolkit.file_tools import (
     SUPPORTED_IMAGE_EXTS,
     apply_rename,
     find_rename_conflicts,
+    find_rename_warnings,
     plan_rename,
     resize_images,
+    undo_rename,
 )
 from office_batch_toolkit.pdf_tools import inspect_pdf, merge_pdfs, split_pdf
 
@@ -1129,7 +1131,8 @@ class OfficeBatchApp:
         ttk.Button(btn_row, text="添加文件", command=self._rename_add_files).pack(side="left", padx=(0, 6))
         ttk.Button(btn_row, text="添加文件夹", command=self._rename_add_folder).pack(side="left", padx=(0, 6))
         ttk.Button(btn_row, text="移除选中", command=self._rename_remove_selected).pack(side="left", padx=(0, 6))
-        ttk.Button(btn_row, text="清空列表", command=self._rename_clear).pack(side="left")
+        ttk.Button(btn_row, text="清空列表", command=self._rename_clear).pack(side="left", padx=(0, 6))
+        ttk.Button(btn_row, text="撤销改名", command=self._undo_rename_from_file).pack(side="left")
         self.rename_count_var = tk.StringVar(value="已选 0 个文件（请点击「预览」后再执行）")
         ttk.Label(btn_row, textvariable=self.rename_count_var, style="Hint.TLabel").pack(side="right")
 
@@ -1143,6 +1146,7 @@ class OfficeBatchApp:
         self.rename_tree.column("new", width=290, anchor="w")
         self.rename_tree.column("status", width=220, anchor="w")
         self.rename_tree.tag_configure("conflict", foreground="#DC2626", background="#FEE2E2")
+        self.rename_tree.tag_configure("warn", foreground="#B45309", background="#FEF3C7")
         self.rename_tree.tag_configure("ok", foreground="#0F766E")
 
         vsb = ttk.Scrollbar(tree_frame, orient="vertical", command=self.rename_tree.yview)
@@ -1328,12 +1332,15 @@ class OfficeBatchApp:
         in_place = bool(self.rn_in_place_var.get())
         out_dir = None if in_place else (self.rn_out_dir_var.get().strip() or None)
         conflicts = find_rename_conflicts(plan, in_place=in_place, out_dir=out_dir)
+        warnings = find_rename_warnings(plan, in_place=in_place, out_dir=out_dir)
 
         self.rename_tree.delete(*self.rename_tree.get_children())
         for idx, (src_str, new_name) in enumerate(plan):
             orig_name = Path(src_str).name
             if idx in conflicts:
                 self.rename_tree.insert("", "end", values=(orig_name, new_name, f"冲突：{conflicts[idx]}"), tags=("conflict",))
+            elif idx in warnings:
+                self.rename_tree.insert("", "end", values=(orig_name, new_name, f"提示：{warnings[idx]}"), tags=("warn",))
             else:
                 self.rename_tree.insert("", "end", values=(orig_name, new_name, "正常"), tags=("ok",))
 
@@ -1350,7 +1357,37 @@ class OfficeBatchApp:
             self.rename_preview_valid = True
             if not self._is_running:
                 self.rename_bar["start_btn"].configure(state="normal")
-            self.rename_count_var.set(f"预览通过：共 {len(plan)} 个文件，无冲突，可以点击「开始执行」")
+            if warnings:
+                self.rename_count_var.set(
+                    f"预览通过：共 {len(plan)} 个文件（其中 {len(warnings)} 个在输出目录已有同名，将自动追加 _2 防覆盖）"
+                )
+            else:
+                self.rename_count_var.set(f"预览通过：共 {len(plan)} 个文件，无冲突，可以点击「开始执行」")
+
+    def _undo_rename_from_file(self) -> None:
+        if self._is_running:
+            messagebox.showinfo("提示", "当前已有任务正在处理中，请稍候。")
+            return
+        chosen = filedialog.askopenfilename(
+            title="选择原地改名生成的撤销清单 (rename_undo_*.json)",
+            filetypes=[("撤销清单 JSON", "rename_undo_*.json"), ("JSON 文件", "*.json")],
+        )
+        if not chosen:
+            return
+        confirmed = messagebox.askyesno(
+            "确认撤销原地改名",
+            f"将按撤销清单恢复原文件名：\n{Path(chosen).name}\n\n确认继续吗？",
+            icon="warning",
+        )
+        if not confirmed:
+            return
+
+        self._active_rename_in_place = False
+
+        def _job(progress_cb: Callable[[int, int, str], None], cancel_event: threading.Event) -> dict[str, Any]:
+            return undo_rename(chosen, progress_cb=progress_cb, cancel_event=cancel_event)
+
+        self._run_background_task("rename_undo", self.rename_bar, _job)
 
     def _start_rename_task(self) -> None:
         if not self.rename_preview_valid or not self.rename_plan:

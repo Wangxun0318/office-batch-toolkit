@@ -27,6 +27,7 @@ from .common import (
 SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 MAX_IMAGE_FILE_BYTES = 100 * 1024 * 1024  # 单张图片 100 MB 上限
 MAX_IMAGE_PIXELS = 89_478_485  # ~89.5MP（与 Pillow 默认解压炸弹阈值一致）
+MAX_IMAGE_EDGE = 20_000  # 单边最大像素硬上限
 MAX_WINDOWS_PATH_LEN = 255
 
 
@@ -114,14 +115,36 @@ def plan_rename(
     return plan
 
 
+def find_rename_warnings(
+    plan: list[tuple[str, str]],
+    in_place: bool = False,
+    out_dir: Optional[str | os.PathLike[str]] = None,
+) -> dict[int, str]:
+    """检测复制模式下输出目录已存在同名文件的非阻断提示（执行时将自动追加 _2 防覆盖）。"""
+    warnings: dict[int, str] = {}
+    if in_place or not out_dir or not str(out_dir).strip():
+        return warnings
+    out_dir_path = Path(out_dir).expanduser()
+    if not out_dir_path.exists() or not out_dir_path.is_dir():
+        return warnings
+    resolved_out = out_dir_path.resolve()
+    for idx, (_src_str, new_name) in enumerate(plan):
+        if not new_name or not new_name.strip():
+            continue
+        if (resolved_out / new_name).exists():
+            warnings[idx] = "输出目录已存在同名文件，执行时将自动追加 _2 防覆盖"
+    return warnings
+
+
 def find_rename_conflicts(
     plan: list[tuple[str, str]],
     in_place: bool = False,
     out_dir: Optional[str | os.PathLike[str]] = None,
 ) -> dict[int, str]:
-    """检测重命名预览计划中的冲突项，返回 {行索引: 冲突原因}。
+    """检测重命名预览计划中的阻断性冲突，返回 {行索引: 冲突原因}。
 
-    同时检测：空名、非法字符/保留名、列表内部重名、目标目录已有同名文件、以及路径超长。
+    阻断项包括：空名、非法字符/保留名、列表内部重名、路径超长，以及原地模式下同目录已有同名非本批文件。
+    复制模式下输出目录已有同名文件属于防覆盖提醒（见 find_rename_warnings），不阻断执行。
     """
     conflicts: dict[int, str] = {}
     seen: dict[tuple[str, str], list[int]] = {}
@@ -149,7 +172,7 @@ def find_rename_conflicts(
             conflicts[idx] = "新文件名包含非法字符（\\ / : * ? \" < > |）或保留名"
             continue
 
-        # 路径长度与目标目录磁盘已有文件冲突检查
+        # 路径长度与原地模式磁盘已有文件冲突检查
         if in_place:
             target_path = Path(src_str).parent / new_name
             if len(str(target_path)) > MAX_WINDOWS_PATH_LEN:
@@ -167,9 +190,6 @@ def find_rename_conflicts(
             target_path = out_dir_path / new_name
             if len(str(target_path)) > MAX_WINDOWS_PATH_LEN:
                 conflicts[idx] = f"目标完整路径超过 {MAX_WINDOWS_PATH_LEN} 字符，Windows 可能无法保存"
-                continue
-            if target_path.exists():
-                conflicts[idx] = "输出目录已存在同名文件"
                 continue
 
         # Windows 路径大小写不敏感；原地改名按各自父目录分组判重，复制模式按统一输出目录判重
@@ -430,6 +450,61 @@ def apply_rename(
     )
 
 
+def undo_rename(
+    undo_json_path: str | os.PathLike[str],
+    progress_cb: ProgressCallback = None,
+    cancel_event: Any = None,
+) -> dict[str, Any]:
+    """根据 rename_undo_*.json 撤销清单，将原地改名后的文件批量恢复为原文件名。"""
+    manifest_path = Path(undo_json_path).expanduser().resolve()
+    out_dir = str(manifest_path.parent)
+    logger = TaskLogger(out_dir, "撤销原地重命名")
+    logger.info(f"撤销清单：{manifest_path}")
+
+    failed: list[tuple[str, str]] = []
+    if not manifest_path.exists() or not manifest_path.is_file():
+        failed.append((manifest_path.name, "撤销清单文件不存在"))
+        log_file = logger.finish(0, failed)
+        return make_result(0, failed, out_dir, log_file=log_file)
+
+    try:
+        entries = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(entries, list) or not entries:
+            raise ValueError("撤销清单内容为空或格式不正确")
+    except Exception as exc:
+        failed.append((manifest_path.name, f"读取撤销清单失败：{exc}"))
+        log_file = logger.finish(0, failed)
+        return make_result(0, failed, out_dir, log_file=log_file)
+
+    reverse_plan: list[tuple[str, str]] = []
+    for item in entries:
+        if not isinstance(item, dict) or "old" not in item or "new" not in item:
+            failed.append((manifest_path.name, "撤销清单条目缺少 old / new 字段"))
+            log_file = logger.finish(0, failed)
+            return make_result(0, failed, out_dir, log_file=log_file)
+        old_p = Path(str(item["old"]))
+        new_p = Path(str(item["new"]))
+        reverse_plan.append((str(new_p), old_p.name))
+
+    conflicts = find_rename_conflicts(reverse_plan, in_place=True)
+    if conflicts:
+        for idx, reason in conflicts.items():
+            failed.append((Path(reverse_plan[idx][0]).name, f"无法安全撤销：{reason}"))
+        log_file = logger.finish(0, failed)
+        return make_result(0, failed, out_dir, log_file=log_file)
+
+    res = apply_rename(
+        reverse_plan,
+        out_dir=out_dir,
+        in_place=True,
+        progress_cb=progress_cb,
+        cancel_event=cancel_event,
+    )
+    logger.info(f"撤销完成：恢复 {res.get('ok', 0)} 个文件，失败 {len(res.get('failed', []))} 个。")
+    logger.finish(int(res.get("ok", 0)), list(res.get("failed", [])), cancelled=bool(res.get("cancelled")))
+    return res
+
+
 def _has_transparency(img: Image.Image) -> bool:
     if img.mode in ("RGBA", "LA", "PA"):
         alpha = img.getchannel("A")
@@ -462,8 +537,13 @@ def _parse_resize_rule(rule: Any, keep_png_alpha_default: bool) -> tuple[str, Op
             raise ValueError(f"无效的尺寸规则「{rule}」：缩放模式必须传入包含像素上限的字典参数。")
         return mode, None, keep_png_alpha_default
     if isinstance(rule, dict):
-        mode = str(rule.get("mode", "compress_only") or "compress_only").strip().lower()
         size_val = rule.get("size", rule.get("max_size", rule.get("width")))
+        if "mode" not in rule or rule.get("mode") is None or str(rule.get("mode")).strip() == "":
+            if size_val is not None:
+                raise ValueError("已指定像素尺寸，请同时明确 mode（max_edge 或 max_width）。")
+            mode = "compress_only"
+        else:
+            mode = str(rule.get("mode")).strip().lower()
         limit_px: Optional[int] = None
         if mode in ("max_edge", "max_width"):
             if isinstance(size_val, bool):
@@ -472,8 +552,8 @@ def _parse_resize_rule(rule: Any, keep_png_alpha_default: bool) -> tuple[str, Op
                 limit_px = int(size_val)
             except (TypeError, ValueError) as exc:
                 raise ValueError("像素上限必须是正整数（例如 1600）。") from exc
-            if limit_px < 1:
-                raise ValueError("像素上限必须大于等于 1。")
+            if limit_px < 1 or limit_px > MAX_IMAGE_EDGE:
+                raise ValueError(f"像素上限必须在 1 至 {MAX_IMAGE_EDGE} 之间。")
         elif mode != "compress_only":
             raise ValueError(f"不支持的尺寸规则：{mode}")
         keep_png = bool(rule.get("keep_png_alpha", keep_png_alpha_default))
@@ -565,8 +645,8 @@ def resize_images(
 
             with Image.open(src_path) as raw_img:
                 raw_w, raw_h = raw_img.size
-                if raw_w * raw_h > MAX_IMAGE_PIXELS:
-                    reason = "图片像素总数过大（超过安全上限），已跳过"
+                if max(raw_w, raw_h) > MAX_IMAGE_EDGE or raw_w * raw_h > MAX_IMAGE_PIXELS:
+                    reason = f"图片尺寸过大（单边上限 {MAX_IMAGE_EDGE} px 或总像素超限），已跳过"
                     logger.warn(f"跳过 {fname}：{reason}")
                     failed.append((fname, reason))
                     emit_progress(progress_cb, idx, total, fname)

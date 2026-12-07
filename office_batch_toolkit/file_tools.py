@@ -28,6 +28,7 @@ SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 MAX_IMAGE_FILE_BYTES = 100 * 1024 * 1024  # 单张图片 100 MB 上限
 MAX_IMAGE_PIXELS = 89_478_485  # ~89.5MP（与 Pillow 默认解压炸弹阈值一致）
 MAX_IMAGE_EDGE = 20_000  # 单边最大像素硬上限
+MAX_BATCH_IMAGES = 2_000  # 单次批量处理图片张数上限
 MAX_WINDOWS_PATH_LEN = 255
 
 
@@ -211,6 +212,8 @@ def apply_rename(
     in_place: bool = False,
     progress_cb: ProgressCallback = None,
     cancel_event: Any = None,
+    *,
+    write_undo: bool = True,
 ) -> dict[str, Any]:
     """F-05 执行：默认复制到输出文件夹并改名（绝不碰原文件）；in_place=True 时才原地改名。
 
@@ -303,7 +306,27 @@ def apply_rename(
 
             emit_progress(progress_cb, idx, total, orig_name)
     else:
-        # 原地改名采用两阶段原子式重命名 + 撤销清单：
+        # 执行前复核一次原地冲突，防止预览后磁盘上新增同名文件导致意外追加 _2
+        pre_conflicts = find_rename_conflicts(items, in_place=True)
+        if pre_conflicts:
+            for c_idx, c_reason in pre_conflicts.items():
+                orig_n = Path(items[c_idx][0]).name or items[c_idx][0]
+                logger.warn(f"执行前复核拦截 {orig_n}：{c_reason}")
+                failed.append((orig_n, f"执行前复核失败：{c_reason}"))
+            log_file = logger.finish(0, failed)
+            return make_result(
+                0,
+                failed,
+                resolved_out_dir,
+                output_files=output_files,
+                conflicts=conflicts,
+                path_mapping=path_mapping,
+                undo_file="",
+                cancelled=False,
+                log_file=log_file,
+            )
+
+        # 原地改名采用两阶段重命名 + 撤销清单：
         # 阶段 1 将有变动的文件统一移至同目录临时名；
         # 阶段 2 落盘为最终文件名，若中途取消或任意文件失败则整体回滚所有已改动文件。
         staged: list[tuple[str, Path, Path, str, str]] = []
@@ -322,7 +345,9 @@ def apply_rename(
                         os.rename(str(final_p), str(rb_tmp))
                         rollback_temps.append((rb_tmp, orig_p))
                     except Exception as rb_exc:
-                        logger.error(f"回滚暂存失败：{final_p.name} -> {orig_p.name}", rb_exc)
+                        reason = f"回滚暂存失败（文件当前位于 {final_p.name}）：{rb_exc}"
+                        logger.error(reason, rb_exc)
+                        failed.append((orig_p.name, reason))
             for _src_s, orig_p, tmp_p, _nn, _on in remaining_staged:
                 if tmp_p.exists():
                     rollback_temps.append((tmp_p, orig_p))
@@ -331,7 +356,9 @@ def apply_rename(
                     if tmp_p.exists() and not orig_p.exists():
                         os.rename(str(tmp_p), str(orig_p))
                 except Exception as rb_exc:
-                    logger.error(f"回滚恢复失败：{tmp_p.name} -> {orig_p.name}", rb_exc)
+                    reason = f"回滚恢复失败（临时文件残留 {tmp_p.name}）：{rb_exc}"
+                    logger.error(reason, rb_exc)
+                    failed.append((orig_p.name, reason))
 
         for idx, (src_str, new_name) in enumerate(items, start=1):
             src_path = Path(src_str)
@@ -425,7 +452,7 @@ def apply_rename(
                 ok_count += 1
                 logger.info(f"已原地改名：{orig_n} -> {Path(final_s).name}")
 
-            if undo_entries:
+            if write_undo and undo_entries:
                 undo_path = Path(resolved_out_dir) / f"rename_undo_{make_timestamp()}.json"
                 undo_path_str, _ = resolve_unique_path(undo_path, logger=logger)
                 try:
@@ -499,6 +526,7 @@ def undo_rename(
         in_place=True,
         progress_cb=progress_cb,
         cancel_event=cancel_event,
+        write_undo=False,
     )
     logger.info(f"撤销完成：恢复 {res.get('ok', 0)} 个文件，失败 {len(res.get('failed', []))} 个。")
     logger.finish(int(res.get("ok", 0)), list(res.get("failed", [])), cancelled=bool(res.get("cancelled")))
@@ -586,6 +614,11 @@ def resize_images(
 
     if not src_paths:
         failed.append(("任务参数", "请至少选择 1 张图片"))
+        log_file = logger.finish(0, failed)
+        return make_result(0, failed, resolved_out_dir, orig_bytes=0, new_bytes=0, log_file=log_file)
+
+    if len(src_paths) > MAX_BATCH_IMAGES:
+        failed.append(("任务参数", f"单次最多处理 {MAX_BATCH_IMAGES} 张图片，请分批处理"))
         log_file = logger.finish(0, failed)
         return make_result(0, failed, resolved_out_dir, orig_bytes=0, new_bytes=0, log_file=log_file)
 

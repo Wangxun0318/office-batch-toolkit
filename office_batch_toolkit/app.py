@@ -834,7 +834,7 @@ class OfficeBatchApp:
         ttk.Label(self.pdf_merge_params, textvariable=self.pdf_merge_summary_var).pack(anchor="w")
         ttk.Label(
             self.pdf_merge_params,
-            text="加密或损坏的 PDF 将自动跳过并记入日志；保留原稿页面、元数据与文件书签（交互表单可能不完整）。",
+            text="加密或损坏的 PDF 将自动跳过并记入日志；保留原稿页面与基础元数据，按源文件生成顶层导航书签（不保留原嵌套书签，复杂表单可能不完整）。",
             style="Hint.TLabel",
         ).pack(anchor="w", pady=(4, 0))
 
@@ -1132,7 +1132,7 @@ class OfficeBatchApp:
         ttk.Button(btn_row, text="添加文件夹", command=self._rename_add_folder).pack(side="left", padx=(0, 6))
         ttk.Button(btn_row, text="移除选中", command=self._rename_remove_selected).pack(side="left", padx=(0, 6))
         ttk.Button(btn_row, text="清空列表", command=self._rename_clear).pack(side="left", padx=(0, 6))
-        ttk.Button(btn_row, text="撤销改名", command=self._undo_rename_from_file).pack(side="left")
+        ttk.Button(btn_row, text="从撤销清单恢复", command=self._undo_rename_from_file).pack(side="left")
         self.rename_count_var = tk.StringVar(value="已选 0 个文件（请点击「预览」后再执行）")
         ttk.Label(btn_row, textvariable=self.rename_count_var, style="Hint.TLabel").pack(side="right")
 

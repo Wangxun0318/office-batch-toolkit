@@ -524,12 +524,19 @@ def apply_rename(
 
 
 def recover_crashed_renames(directory: str | os.PathLike[str]) -> dict[str, Any]:
-    """扫描目录中因异常崩溃残留的 .__rename_journal_*.json，将阶段 1 临时文件与阶段 2 已落盘文件统一恢复为原名。"""
+    """扫描目录中因异常崩溃残留的 .__rename_journal_*.json，幂等地将阶段 1/2 残留文件整体恢复为原名。"""
     target_dir = Path(directory).expanduser().resolve()
     restored = 0
     failed: list[tuple[str, str]] = []
     if not target_dir.exists() or not target_dir.is_dir():
         return make_result(0, failed, str(target_dir))
+
+    # 清理原子写日志中途崩溃可能残留的孤儿 .tmp 文件
+    for orphan_tmp in target_dir.glob(".__rename_journal_*.tmp"):
+        try:
+            orphan_tmp.unlink()
+        except OSError:
+            pass
 
     journals = sorted(target_dir.glob(".__rename_journal_*.json"))
     for jpath in journals:
@@ -541,7 +548,8 @@ def recover_crashed_renames(directory: str | os.PathLike[str]) -> dict[str, Any]
         all_clean = True
         pending_restore: list[tuple[Path, Path]] = []
         if isinstance(items, list):
-            # 第一步：把阶段 2 已落盘的 final 文件先统一移至临时名（避免链式/互换恢复冲突）
+            journal_updated = False
+            # 第一步：把阶段 2 已落盘的 final 文件先统一移至临时名，并立即回写日志确保二次崩溃仍幂等可恢复
             for entry in items:
                 if not isinstance(entry, dict):
                     continue
@@ -554,6 +562,9 @@ def recover_crashed_renames(directory: str | os.PathLike[str]) -> dict[str, Any]
                         rb_tmp = final_p.parent / f".__tmp_rec_{uuid.uuid4().hex}{orig_p.suffix}"
                         try:
                             os.rename(str(final_p), str(rb_tmp))
+                            entry["tmp"] = str(rb_tmp)
+                            entry.pop("final", None)
+                            journal_updated = True
                             pending_restore.append((rb_tmp, orig_p))
                         except Exception as exc:
                             all_clean = False
@@ -561,6 +572,15 @@ def recover_crashed_renames(directory: str | os.PathLike[str]) -> dict[str, Any]
                         continue
                 if tmp_p.exists():
                     pending_restore.append((tmp_p, orig_p))
+
+            if journal_updated:
+                tmp_j = jpath.with_suffix(".tmp")
+                try:
+                    with open(tmp_j, "w", encoding="utf-8") as jf:
+                        json.dump(items, jf, ensure_ascii=False)
+                    os.replace(str(tmp_j), str(jpath))
+                except OSError:
+                    pass
 
             # 第二步：统一将临时文件恢复为原文件名
             for cur_tmp, orig_p in pending_restore:

@@ -1794,15 +1794,21 @@ class OfficeBatchApp:
                 elif kind == "done":
                     self._set_running_state(False)
                     cancelled = bool(payload.get("cancelled"))
+                    is_in_place_rename = self._active_task_kind == "rename" and self._active_rename_in_place
                     if cancelled:
-                        self._active_bar["status_var"].set("已取消：已完成的结果已保留")
+                        if is_in_place_rename:
+                            self._active_bar["status_var"].set("已取消：原地改名已整体回滚，原文件未变动")
+                        elif self._active_task_kind in ("excel_merge", "pdf_merge"):
+                            self._active_bar["status_var"].set("已取消：合并任务已中止，未生成残缺文件")
+                        else:
+                            self._active_bar["status_var"].set("已取消：已完成的结果已保留")
                     else:
                         self._active_bar["pbar"].configure(value=100)
                         self._active_bar["status_var"].set(
                             f"处理完成：成功 {payload.get('ok', 0)}，失败 {len(payload.get('failed', []))}"
                         )
-                    # 原地改名后将界面列表同步更新为新路径，避免重复对旧路径执行
-                    if self._active_task_kind == "rename" and self._active_rename_in_place:
+                    # 原地改名正常完成后将界面列表同步更新为新路径，避免重复对旧路径执行
+                    if not cancelled and is_in_place_rename:
                         mapping = payload.get("path_mapping") or {}
                         if mapping:
                             self.rename_files = [mapping.get(p, p) for p in self.rename_files]
@@ -1842,7 +1848,15 @@ class OfficeBatchApp:
         body = ttk.Frame(dlg, padding=18)
         body.pack(fill="both", expand=True)
 
-        headline = "任务已取消（已完成的结果已保留）" if cancelled else "处理已完成"
+        if cancelled:
+            if self._active_task_kind == "rename" and self._active_rename_in_place:
+                headline = "任务已取消（原地改名已整体回滚，原文件未变动）"
+            elif self._active_task_kind in ("excel_merge", "pdf_merge"):
+                headline = "任务已取消（未生成残缺合并文件）"
+            else:
+                headline = "任务已取消（已完成的结果已保留）"
+        else:
+            headline = "处理已完成"
         ttk.Label(body, text=headline, font=("Microsoft YaHei UI", 11, "bold"), foreground="#0F766E").pack(
             anchor="w", pady=(0, 10)
         )

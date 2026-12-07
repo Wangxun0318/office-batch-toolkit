@@ -667,6 +667,74 @@ class AcceptanceTestSuite(unittest.TestCase):
         self.assertEqual(res_cap["ok"], 0)
         self.assertIn(str(MAX_BATCH_IMAGES), res_cap["failed"][0][1])
 
+    # 回归测试：链式互换阶段 2 崩溃恢复、原名冲突上报、孤儿 .tmp 清理、真实 resolve_unique_path 产出 .used_2.json 拦截
+    def test_crash_recovery_chain_swap_idempotency_and_real_used_2(self) -> None:
+        d = self.tmp_root / "swap_rec_dir"
+        d.mkdir()
+
+        # 1. 孤儿 .__rename_journal_*.tmp 应被自动清理
+        orphan_tmp = d / ".__rename_journal_20261207_120000.tmp"
+        orphan_tmp.write_text("partial", encoding="utf-8")
+
+        # 2. 模拟互换改名 A<->B 在阶段 2 崩溃：A 已落盘到 B，B 仍在 tmp
+        file_a = d / "A.txt"
+        file_b = d / "B.txt"
+        tmp_b = d / ".__tmp_rename_b.txt"
+        file_b.write_text("content_A", encoding="utf-8")  # A 已经改名为 B
+        tmp_b.write_text("content_B", encoding="utf-8")   # B 还在临时名
+        jpath = d / ".__rename_journal_swap.json"
+        jpath.write_text(
+            json.dumps(
+                [
+                    {"orig": str(file_a), "tmp": str(d / ".__tmp_rename_a.txt"), "final": str(file_b)},
+                    {"orig": str(file_b), "tmp": str(tmp_b)},
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        rec = recover_crashed_renames(d)
+        self.assertEqual(rec["ok"], 2)
+        self.assertEqual(rec["failed"], [])
+        self.assertFalse(orphan_tmp.exists())
+        self.assertFalse(jpath.exists())
+        self.assertEqual(file_a.read_text(encoding="utf-8"), "content_A")
+        self.assertEqual(file_b.read_text(encoding="utf-8"), "content_B")
+
+        # 3. 模拟恢复时原名被外部重建 -> 保留临时文件、保留日志、明确记入 failed
+        conflict_orig = d / "conflict.txt"
+        conflict_tmp = d / ".__tmp_rename_c.txt"
+        conflict_orig.write_text("external_new", encoding="utf-8")
+        conflict_tmp.write_text("old_data", encoding="utf-8")
+        jpath2 = d / ".__rename_journal_conflict.json"
+        jpath2.write_text(json.dumps([{"orig": str(conflict_orig), "tmp": str(conflict_tmp)}]), encoding="utf-8")
+
+        rec2 = recover_crashed_renames(d)
+        self.assertEqual(rec2["ok"], 0)
+        self.assertEqual(len(rec2["failed"]), 1)
+        self.assertIn("目标原名已存在", rec2["failed"][0][1])
+        self.assertTrue(conflict_tmp.exists())
+        self.assertTrue(jpath2.exists())
+
+        # 4. 真实驱动 resolve_unique_path 产出 .used_2.json，验证二次复用被拦截
+        u_dir = self.tmp_root / "real_used_2"
+        u_dir.mkdir()
+        s = u_dir / "one.txt"
+        s.write_text("1", encoding="utf-8")
+        res_rn = apply_rename([(str(s), "two.txt")], None, in_place=True)
+        undo_p = Path(res_rn["undo_file"])
+        # 预先制造同名 .used.json，迫使 undo_rename 通过 resolve_unique_path 生成 .used_2.json
+        pre_used = undo_p.with_name(undo_p.stem + ".used.json")
+        pre_used.write_text("[]", encoding="utf-8")
+
+        res_u = undo_rename(undo_p)
+        self.assertEqual(res_u["ok"], 1)
+        real_used2 = undo_p.with_name(undo_p.stem + ".used_2.json")
+        self.assertTrue(real_used2.exists())
+        res_u2 = undo_rename(real_used2)
+        self.assertEqual(res_u2["ok"], 0)
+        self.assertIn("已使用过", res_u2["failed"][0][1])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,6 +24,16 @@ from .common import (
 ENCRYPTED_OR_BROKEN_MSG = "文件已加密/损坏，无法处理"
 
 
+def _ensure_pdf_readable(reader: PdfReader) -> bool:
+    """检查 PDF 是否可读；若仅设了权限密码（空打开密码），尝试用空密码解锁。"""
+    if not reader.is_encrypted:
+        return True
+    try:
+        return bool(reader.decrypt(""))
+    except Exception:
+        return False
+
+
 def inspect_pdf(src: str | os.PathLike[str]) -> tuple[Optional[int], Optional[str]]:
     """检查单个 PDF 的页数；若加密或损坏则返回 (None, 中文原因)。"""
     p = Path(src)
@@ -32,11 +42,12 @@ def inspect_pdf(src: str | os.PathLike[str]) -> tuple[Optional[int], Optional[st
     if p.suffix.lower() != ".pdf":
         return None, "不是 PDF 文件"
     try:
-        reader = PdfReader(str(p))
-        if reader.is_encrypted:
-            return None, ENCRYPTED_OR_BROKEN_MSG
-        page_count = len(reader.pages)
-        return page_count, None
+        with open(p, "rb") as f:
+            reader = PdfReader(f)
+            if not _ensure_pdf_readable(reader):
+                return None, ENCRYPTED_OR_BROKEN_MSG
+            page_count = len(reader.pages)
+            return page_count, None
     except Exception:
         return None, ENCRYPTED_OR_BROKEN_MSG
 
@@ -141,7 +152,7 @@ def merge_pdfs(
 
         try:
             reader = PdfReader(str(src_path))
-            if reader.is_encrypted:
+            if not _ensure_pdf_readable(reader):
                 logger.warn(f"跳过加密 PDF：{fname}")
                 failed.append((fname, ENCRYPTED_OR_BROKEN_MSG))
                 emit_progress(progress_cb, idx, total, fname)
@@ -234,85 +245,93 @@ def split_pdf(
         log_file = logger.finish(0, failed)
         return make_result(0, failed, resolved_out_dir, total_pages=0, log_file=log_file)
 
+    src_f = None
     try:
-        reader = PdfReader(str(src_path))
-        if reader.is_encrypted:
+        src_f = open(src_path, "rb")
+        reader = PdfReader(src_f)
+        if not _ensure_pdf_readable(reader):
+            src_f.close()
             failed.append((fname, ENCRYPTED_OR_BROKEN_MSG))
             log_file = logger.finish(0, failed)
             return make_result(0, failed, resolved_out_dir, total_pages=0, log_file=log_file)
         total_pages = len(reader.pages)
     except Exception as exc:
+        if src_f is not None:
+            src_f.close()
         logger.error(f"读取 PDF 失败：{fname}", exc)
         failed.append((fname, ENCRYPTED_OR_BROKEN_MSG))
         log_file = logger.finish(0, failed)
         return make_result(0, failed, resolved_out_dir, total_pages=0, log_file=log_file)
 
-    if total_pages == 0:
-        failed.append((fname, "PDF 不包含任何页面，无法拆分"))
-        log_file = logger.finish(0, failed)
-        return make_result(0, failed, resolved_out_dir, total_pages=0, log_file=log_file)
-
-    # 先校验拆分参数，不合法时直接拦截不生成任何文件
-    segments: list[tuple[int, int]] = []
-    mode_norm = str(mode or "").strip().lower()
     try:
-        if mode_norm == "range":
-            segments = parse_page_ranges(str(spec), total_pages)
-        elif mode_norm == "every_n":
-            try:
-                step = int(str(spec).strip())
-            except (TypeError, ValueError) as exc:
-                raise ValueError("每份页数必须是正整数（例如 2）。") from exc
-            if step < 1:
-                raise ValueError("每份页数必须大于等于 1。")
-            for start in range(1, total_pages + 1, step):
-                end = min(start + step - 1, total_pages)
-                segments.append((start, end))
-        else:
-            raise ValueError(f"不支持的拆分模式：{mode}（仅支持 range 或 every_n）")
-    except ValueError as exc:
-        reason = str(exc)
-        logger.warn(f"参数校验未通过：{reason}")
-        failed.append((fname, reason))
-        log_file = logger.finish(0, failed)
-        return make_result(0, failed, resolved_out_dir, total_pages=total_pages, log_file=log_file)
+        if total_pages == 0:
+            failed.append((fname, "PDF 不包含任何页面，无法拆分"))
+            log_file = logger.finish(0, failed)
+            return make_result(0, failed, resolved_out_dir, total_pages=0, log_file=log_file)
 
-    base_stem = sanitize_filename_part(src_path.stem, empty_fallback="pdf")
-    total_segs = len(segments)
-    ok_count = 0
-    cancelled = False
-
-    logger.info(f"源文件共 {total_pages} 页，按规则拆分为 {total_segs} 个文件。")
-
-    for idx, (start, end) in enumerate(segments, start=1):
-        if is_cancelled(cancel_event):
-            cancelled = True
-            logger.warn(f"用户取消了 PDF 拆分任务，已完成 {ok_count}/{total_segs} 份。")
-            break
-
-        desired_name = f"{base_stem}_p{start}-{end}.pdf"
-        target_path, _ = resolve_unique_path(Path(resolved_out_dir) / desired_name, logger=logger)
-        out_name = Path(target_path).name
-
-        emit_progress(progress_cb, idx - 1, total_segs, out_name)
-
-        writer = PdfWriter()
+        # 先校验拆分参数，不合法时直接拦截不生成任何文件
+        segments: list[tuple[int, int]] = []
+        mode_norm = str(mode or "").strip().lower()
         try:
-            for page_num in range(start, end + 1):
-                writer.add_page(reader.pages[page_num - 1])
-            with open(target_path, "wb") as f:
-                writer.write(f)
-            ok_count += 1
-            output_files.append(target_path)
-            logger.info(f"已生成：{out_name}（第 {start}-{end} 页，共 {end - start + 1} 页）")
-        except Exception as exc:
-            reason = f"写入第 {start}-{end} 页失败：{exc}"
-            logger.error(f"{out_name} -> {reason}", exc)
-            failed.append((out_name, reason))
-        finally:
-            writer.close()
+            if mode_norm == "range":
+                segments = parse_page_ranges(str(spec), total_pages)
+            elif mode_norm == "every_n":
+                try:
+                    step = int(str(spec).strip())
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("每份页数必须是正整数（例如 2）。") from exc
+                if step < 1:
+                    raise ValueError("每份页数必须大于等于 1。")
+                for start in range(1, total_pages + 1, step):
+                    end = min(start + step - 1, total_pages)
+                    segments.append((start, end))
+            else:
+                raise ValueError(f"不支持的拆分模式：{mode}（仅支持 range 或 every_n）")
+        except ValueError as exc:
+            reason = str(exc)
+            logger.warn(f"参数校验未通过：{reason}")
+            failed.append((fname, reason))
+            log_file = logger.finish(0, failed)
+            return make_result(0, failed, resolved_out_dir, total_pages=total_pages, log_file=log_file)
 
-        emit_progress(progress_cb, idx, total_segs, out_name)
+        base_stem = sanitize_filename_part(src_path.stem, empty_fallback="pdf")
+        total_segs = len(segments)
+        ok_count = 0
+        cancelled = False
+
+        logger.info(f"源文件共 {total_pages} 页，按规则拆分为 {total_segs} 个文件。")
+
+        for idx, (start, end) in enumerate(segments, start=1):
+            if is_cancelled(cancel_event):
+                cancelled = True
+                logger.warn(f"用户取消了 PDF 拆分任务，已完成 {ok_count}/{total_segs} 份。")
+                break
+
+            desired_name = f"{base_stem}_p{start}-{end}.pdf"
+            target_path, _ = resolve_unique_path(Path(resolved_out_dir) / desired_name, logger=logger)
+            out_name = Path(target_path).name
+
+            emit_progress(progress_cb, idx - 1, total_segs, out_name)
+
+            writer = PdfWriter()
+            try:
+                for page_num in range(start, end + 1):
+                    writer.add_page(reader.pages[page_num - 1])
+                with open(target_path, "wb") as f:
+                    writer.write(f)
+                ok_count += 1
+                output_files.append(target_path)
+                logger.info(f"已生成：{out_name}（第 {start}-{end} 页，共 {end - start + 1} 页）")
+            except Exception as exc:
+                reason = f"写入第 {start}-{end} 页失败：{exc}"
+                logger.error(f"{out_name} -> {reason}", exc)
+                failed.append((out_name, reason))
+            finally:
+                writer.close()
+
+            emit_progress(progress_cb, idx, total_segs, out_name)
+    finally:
+        src_f.close()
 
     log_file = logger.finish(ok_count, failed, cancelled=cancelled)
     return make_result(

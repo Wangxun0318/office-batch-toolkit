@@ -135,6 +135,8 @@ class _WindowsDropHook:
             shell32.DragFinish.argtypes = [ctypes.c_void_p]
 
             orig_proc = get_wnd_proc(hwnd, GWLP_WNDPROC)
+            if not orig_proc:
+                return
             self._orig_wndproc = orig_proc
 
             def _wndproc(h: int, msg: int, wparam: int, lparam: int) -> int:
@@ -207,6 +209,8 @@ class OfficeBatchApp:
         self._msg_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._is_running = False
         self._active_task_kind = ""
+        self._active_rename_in_place = False
+        self._close_after_task = False
 
         # 状态数据
         self.excel_files: list[str] = []
@@ -218,6 +222,7 @@ class OfficeBatchApp:
         self.image_files: list[str] = []
 
         self._build_ui()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close_window)
         self._drop_hook = _WindowsDropHook(self.root, self._handle_dropped_paths)
         self._drop_hook.install()
         self.root.after(60, self._poll_queue)
@@ -462,14 +467,17 @@ class OfficeBatchApp:
 
         ttk.Label(r1, text="表头行：").pack(side="left")
         self.excel_header_row_var = tk.IntVar(value=1)
-        ttk.Spinbox(
+        header_spin = ttk.Spinbox(
             r1,
             from_=1,
             to=50,
             width=5,
             textvariable=self.excel_header_row_var,
             command=self._excel_reload_columns,
-        ).pack(side="left", padx=(4, 14))
+        )
+        header_spin.pack(side="left", padx=(4, 14))
+        header_spin.bind("<FocusOut>", lambda _e: self._excel_reload_columns())
+        header_spin.bind("<Return>", lambda _e: self._excel_reload_columns())
 
         ttk.Label(r1, text="拆分列：").pack(side="left")
         self.excel_key_col_var = tk.StringVar()
@@ -913,7 +921,8 @@ class OfficeBatchApp:
         indices = sorted((self.pdf_tree.index(item) for item in sel), reverse=True)
         for idx in indices:
             if 0 <= idx < len(self.pdf_files):
-                self.pdf_files.pop(idx)
+                removed = self.pdf_files.pop(idx)
+                self.pdf_page_cache.pop(removed, None)
         self._pdf_refresh_tree()
 
     def _pdf_clear(self) -> None:
@@ -1240,6 +1249,7 @@ class OfficeBatchApp:
 
         plan_snapshot = list(self.rename_plan)
         out_dir = None if in_place else (self.rn_out_dir_var.get().strip() or None)
+        self._active_rename_in_place = in_place
 
         def _job(progress_cb: Callable[[int, int, str], None], cancel_event: threading.Event) -> dict[str, Any]:
             return apply_rename(
@@ -1506,6 +1516,19 @@ class OfficeBatchApp:
         self._worker_thread = threading.Thread(target=_worker, daemon=True)
         self._worker_thread.start()
 
+    def _on_close_window(self) -> None:
+        if not self._is_running:
+            self.root.destroy()
+            return
+        confirmed = messagebox.askyesno(
+            "任务正在运行",
+            "当前有批量处理任务正在执行，直接退出可能导致正在写入的文件损坏。\n\n是否取消当前任务并在安全收尾后退出？",
+            icon="warning",
+        )
+        if confirmed:
+            self._close_after_task = True
+            self._request_cancel()
+
     def _request_cancel(self) -> None:
         if self._cancel_event is not None and self._is_running:
             self._cancel_event.set()
@@ -1532,13 +1555,22 @@ class OfficeBatchApp:
                         self._active_bar["status_var"].set(
                             f"处理完成：成功 {payload.get('ok', 0)}，失败 {len(payload.get('failed', []))}"
                         )
-                    # 原地改名后刷新预览状态，避免重复对旧路径执行
-                    if self._active_task_kind == "rename" and self.rn_in_place_var.get():
-                        self._invalidate_rename_preview()
+                    # 原地改名后将界面列表同步更新为新路径，避免重复对旧路径执行
+                    if self._active_task_kind == "rename" and self._active_rename_in_place:
+                        mapping = payload.get("path_mapping") or {}
+                        if mapping:
+                            self.rename_files = [mapping.get(p, p) for p in self.rename_files]
+                        self._rename_refresh_tree_raw()
+                    if self._close_after_task:
+                        self.root.destroy()
+                        return
                     self._show_result_dialog(payload)
                 elif kind == "error":
                     self._set_running_state(False)
                     self._active_bar["status_var"].set("处理失败，请检查输入文件与输出目录权限")
+                    if self._close_after_task:
+                        self.root.destroy()
+                        return
                     messagebox.showerror("处理失败", f"未能完成处理：\n{payload}")
         except queue.Empty:
             pass

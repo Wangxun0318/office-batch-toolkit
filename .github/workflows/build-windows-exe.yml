@@ -1,0 +1,70 @@
+name: Build Windows EXE
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-exe:
+    name: Test & Build OfficeBatchToolkit.exe
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run acceptance and regression tests
+        run: python -m unittest tests/test_acceptance.py -v
+
+      - name: Build single-file EXE via build.bat
+        shell: cmd
+        run: .\build.bat
+
+      - name: Verify EXE output and size
+        shell: pwsh
+        run: |
+          $exePath = "dist\OfficeBatchToolkit.exe"
+          if (-not (Test-Path $exePath)) {
+            Write-Error "Build artifact not found: $exePath"
+            exit 1
+          }
+          $sizeMB = [math]::Round((Get-Item $exePath).Length / 1MB, 2)
+          Write-Host "Built $exePath ($sizeMB MB)"
+          if ($sizeMB -gt 60) {
+            Write-Warning "EXE size ($sizeMB MB) exceeds the 60 MB target."
+          }
+
+      - name: Upload OfficeBatchToolkit.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OfficeBatchToolkit-${{ github.sha }}
+          path: dist/OfficeBatchToolkit.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/OfficeBatchToolkit.exe
+          generate_release_notes: true

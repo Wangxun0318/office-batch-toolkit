@@ -104,8 +104,11 @@ def find_rename_conflicts(plan: list[tuple[str, str]], in_place: bool = False) -
     seen: dict[tuple[str, str], list[int]] = {}
 
     for idx, (src_str, new_name) in enumerate(plan):
-        if not new_name or not new_name.strip() or not Path(new_name).stem.strip():
+        if not new_name or not new_name.strip():
             conflicts[idx] = "新文件名为空"
+            continue
+        if new_name.startswith(".") and not Path(src_str).name.startswith("."):
+            conflicts[idx] = "新文件名缺少主名（仅剩扩展名）"
             continue
         if has_illegal_filename_chars(new_name):
             conflicts[idx] = "新文件名包含非法字符（\\ / : * ? \" < > |）或保留名"
@@ -155,84 +158,145 @@ def apply_rename(
     failed: list[tuple[str, str]] = []
     conflicts: list[tuple[str, str]] = []
     output_files: list[str] = []
+    path_mapping: dict[str, str] = {}
 
     if not items:
         failed.append(("任务参数", "没有可重命名的文件，请先添加文件并预览"))
         log_file = logger.finish(0, failed)
-        return make_result(0, failed, resolved_out_dir, conflicts=conflicts, log_file=log_file)
+        return make_result(
+            0,
+            failed,
+            resolved_out_dir,
+            conflicts=conflicts,
+            path_mapping=path_mapping,
+            log_file=log_file,
+        )
 
     total = len(items)
     ok_count = 0
     cancelled = False
 
-    for idx, (src_str, new_name) in enumerate(items, start=1):
-        src_path = Path(src_str)
-        orig_name = src_path.name or src_str
+    if not in_place:
+        for idx, (src_str, new_name) in enumerate(items, start=1):
+            src_path = Path(src_str)
+            orig_name = src_path.name or src_str
 
-        if is_cancelled(cancel_event):
-            cancelled = True
-            logger.warn(f"用户取消了重命名任务，已完成 {ok_count}/{total} 个文件。")
-            break
+            if is_cancelled(cancel_event):
+                cancelled = True
+                logger.warn(f"用户取消了重命名任务，已完成 {ok_count}/{total} 个文件。")
+                break
 
-        emit_progress(progress_cb, idx - 1, total, orig_name)
+            emit_progress(progress_cb, idx - 1, total, orig_name)
 
-        if not src_path.exists() or not src_path.is_file():
-            reason = "源文件不存在或已被移动"
-            logger.warn(f"跳过 {orig_name}：{reason}")
-            failed.append((orig_name, reason))
-            emit_progress(progress_cb, idx, total, orig_name)
-            continue
+            if not src_path.exists() or not src_path.is_file():
+                reason = "源文件不存在或已被移动"
+                logger.warn(f"跳过 {orig_name}：{reason}")
+                failed.append((orig_name, reason))
+                emit_progress(progress_cb, idx, total, orig_name)
+                continue
 
-        if has_illegal_filename_chars(new_name):
-            reason = f"目标文件名「{new_name}」包含非法字符或为系统保留名"
-            logger.warn(f"跳过 {orig_name}：{reason}")
-            failed.append((orig_name, reason))
-            emit_progress(progress_cb, idx, total, orig_name)
-            continue
+            if has_illegal_filename_chars(new_name):
+                reason = f"目标文件名「{new_name}」包含非法字符或为系统保留名"
+                logger.warn(f"跳过 {orig_name}：{reason}")
+                failed.append((orig_name, reason))
+                emit_progress(progress_cb, idx, total, orig_name)
+                continue
 
-        try:
-            if not in_place:
+            try:
                 desired_path = Path(resolved_out_dir) / new_name
                 final_path, renamed_conflict = resolve_unique_path(desired_path, logger=logger)
                 shutil.copy2(str(src_path), final_path)
                 if renamed_conflict:
                     conflicts.append((new_name, Path(final_path).name))
                 output_files.append(final_path)
+                path_mapping[src_str] = final_path
                 ok_count += 1
                 logger.info(f"已复制改名：{orig_name} -> {Path(final_path).name}")
-            else:
-                parent_dir = src_path.parent
-                desired_path = parent_dir / new_name
-                if src_path.name == new_name:
-                    output_files.append(str(src_path))
-                    ok_count += 1
-                    logger.info(f"文件名未变化，跳过：{orig_name}")
-                elif src_path.name.lower() == new_name.lower():
-                    # Windows 仅改变大小写时需经临时文件名中转
-                    tmp_path = parent_dir / f".__tmp_rename_{uuid.uuid4().hex}{src_path.suffix}"
-                    os.rename(str(src_path), str(tmp_path))
-                    os.rename(str(tmp_path), str(desired_path))
-                    output_files.append(str(desired_path))
-                    ok_count += 1
-                    logger.info(f"已原地改名（大小写）：{orig_name} -> {new_name}")
-                else:
-                    final_path, renamed_conflict = resolve_unique_path(desired_path, logger=logger)
-                    os.rename(str(src_path), final_path)
-                    if renamed_conflict:
-                        conflicts.append((new_name, Path(final_path).name))
-                    output_files.append(final_path)
-                    ok_count += 1
-                    logger.info(f"已原地改名：{orig_name} -> {Path(final_path).name}")
-        except PermissionError as exc:
-            reason = "文件正被其他程序占用或无写入权限"
-            logger.error(f"{orig_name} -> {reason}", exc)
-            failed.append((orig_name, reason))
-        except Exception as exc:
-            reason = f"重命名失败：{exc}"
-            logger.error(f"{orig_name} -> {reason}", exc)
-            failed.append((orig_name, reason))
+            except PermissionError as exc:
+                reason = "文件正被其他程序占用或无写入权限"
+                logger.error(f"{orig_name} -> {reason}", exc)
+                failed.append((orig_name, reason))
+            except Exception as exc:
+                reason = f"重命名失败：{exc}"
+                logger.error(f"{orig_name} -> {reason}", exc)
+                failed.append((orig_name, reason))
 
-        emit_progress(progress_cb, idx, total, orig_name)
+            emit_progress(progress_cb, idx, total, orig_name)
+    else:
+        # 原地改名采用两阶段重命名：先统一移至同目录临时名，再改为最终名，
+        # 避免链式改名（如 001->002, 002->003）、互换改名（a<->b）或仅改大小写时发生冲突。
+        staged: list[tuple[str, Path, Path, str, str]] = []
+        for idx, (src_str, new_name) in enumerate(items, start=1):
+            src_path = Path(src_str)
+            orig_name = src_path.name or src_str
+
+            if is_cancelled(cancel_event):
+                cancelled = True
+                logger.warn(f"用户取消了重命名任务，正在收尾已暂存的 {len(staged)} 个文件。")
+                break
+
+            emit_progress(progress_cb, idx - 1, total, orig_name)
+
+            if not src_path.exists() or not src_path.is_file():
+                reason = "源文件不存在或已被移动"
+                logger.warn(f"跳过 {orig_name}：{reason}")
+                failed.append((orig_name, reason))
+                continue
+
+            if has_illegal_filename_chars(new_name):
+                reason = f"目标文件名「{new_name}」包含非法字符或为系统保留名"
+                logger.warn(f"跳过 {orig_name}：{reason}")
+                failed.append((orig_name, reason))
+                continue
+
+            if src_path.name == new_name:
+                output_files.append(str(src_path))
+                path_mapping[src_str] = str(src_path)
+                ok_count += 1
+                logger.info(f"文件名未变化，跳过：{orig_name}")
+                continue
+
+            parent_dir = src_path.parent
+            tmp_path = parent_dir / f".__tmp_rename_{uuid.uuid4().hex}{src_path.suffix}"
+            while tmp_path.exists():
+                tmp_path = parent_dir / f".__tmp_rename_{uuid.uuid4().hex}{src_path.suffix}"
+
+            try:
+                os.rename(str(src_path), str(tmp_path))
+                staged.append((src_str, src_path, tmp_path, new_name, orig_name))
+            except PermissionError as exc:
+                reason = "文件正被其他程序占用或无写入权限"
+                logger.error(f"{orig_name} -> {reason}", exc)
+                failed.append((orig_name, reason))
+            except Exception as exc:
+                reason = f"重命名失败：{exc}"
+                logger.error(f"{orig_name} -> {reason}", exc)
+                failed.append((orig_name, reason))
+
+        # 阶段 2：将已暂存的文件全部落盘为最终文件名（确保不残留临时文件）
+        for done_i, (src_str, src_path, tmp_path, new_name, orig_name) in enumerate(staged, start=1):
+            desired_path = src_path.parent / new_name
+            try:
+                final_path, renamed_conflict = resolve_unique_path(desired_path, logger=logger)
+                os.rename(str(tmp_path), final_path)
+                if renamed_conflict:
+                    conflicts.append((new_name, Path(final_path).name))
+                output_files.append(final_path)
+                path_mapping[src_str] = final_path
+                ok_count += 1
+                logger.info(f"已原地改名：{orig_name} -> {Path(final_path).name}")
+            except Exception as exc:
+                # 落盘失败时尝试回滚至原文件名
+                try:
+                    if tmp_path.exists() and not src_path.exists():
+                        os.rename(str(tmp_path), str(src_path))
+                except Exception:
+                    pass
+                reason = f"重命名失败：{exc}"
+                logger.error(f"{orig_name} -> {reason}", exc)
+                failed.append((orig_name, reason))
+
+            emit_progress(progress_cb, min(total, done_i), total, orig_name)
 
     log_file = logger.finish(ok_count, failed, cancelled=cancelled)
     return make_result(
@@ -241,6 +305,7 @@ def apply_rename(
         out_dir=resolved_out_dir,
         output_files=output_files,
         conflicts=conflicts,
+        path_mapping=path_mapping,
         cancelled=cancelled,
         log_file=log_file,
     )
@@ -324,7 +389,7 @@ def resize_images(
         mode, limit_px, keep_png = _parse_resize_rule(rule, keep_png_alpha)
         jpg_quality = int(quality)
         if not (1 <= jpg_quality <= 95):
-            raise ValueError("JPG 质量需在 60 至 95 之间。")
+            raise ValueError("JPG 质量需在 1 至 95 之间（推荐 60 至 95）。")
     except ValueError as exc:
         failed.append(("任务参数", str(exc)))
         log_file = logger.finish(0, failed)

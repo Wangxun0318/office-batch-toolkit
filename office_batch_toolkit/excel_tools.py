@@ -100,6 +100,8 @@ def _read_xls_rows(src: Path, sheet_name: Optional[str] = None) -> tuple[str, li
                         val = xlrd.xldate_as_datetime(val, wb.datemode)
                     except Exception:
                         pass
+                elif cell.ctype == xlrd.XL_CELL_NUMBER and isinstance(val, float) and val.is_integer():
+                    val = int(val)
                 row_vals.append(val)
             rows.append(row_vals)
         return ws.name, rows
@@ -396,6 +398,8 @@ def split_excel(
         raw_val = row[key_col_idx] if key_col_idx < len(row) else None
         if raw_val is None or str(raw_val).strip() == "":
             group_key = ""  # 空值统一归入 _空白
+        elif isinstance(raw_val, float) and raw_val.is_integer():
+            group_key = str(int(raw_val))
         else:
             group_key = str(raw_val).strip()
         groups.setdefault(group_key, []).append(r_i)

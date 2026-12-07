@@ -17,6 +17,7 @@ import openpyxl
 from PIL import Image
 from pypdf import PdfReader, PdfWriter
 
+from office_batch_toolkit.common import has_illegal_filename_chars, sanitize_filename_part
 from office_batch_toolkit.excel_tools import merge_excels, split_excel
 from office_batch_toolkit.file_tools import (
     apply_rename,
@@ -382,6 +383,43 @@ class AcceptanceTestSuite(unittest.TestCase):
 
         log_text = (out_dir / "log.txt").read_text(encoding="utf-8")
         self.assertIn("输出文件重名，已自动改名为：重复运行_p1-2_2.pdf", log_text)
+
+    # 回归测试：原地链式/互换重命名不产生误判冲突
+    def test_in_place_chain_and_swap_rename(self) -> None:
+        d = self.tmp_root / "in_place_chain"
+        d.mkdir()
+        f1 = d / "001.txt"
+        f2 = d / "002.txt"
+        f1.write_text("file1", encoding="utf-8")
+        f2.write_text("file2", encoding="utf-8")
+
+        # 链式移位：001.txt -> 002.txt, 002.txt -> 003.txt
+        plan = [(str(f1), "002.txt"), (str(f2), "003.txt")]
+        self.assertEqual(find_rename_conflicts(plan, in_place=True), {})
+        res = apply_rename(plan, None, in_place=True)
+
+        self.assertEqual(res["ok"], 2)
+        self.assertEqual(res["failed"], [])
+        self.assertEqual(res["conflicts"], [])
+        self.assertFalse(f1.exists())
+        self.assertEqual((d / "002.txt").read_text(encoding="utf-8"), "file1")
+        self.assertEqual((d / "003.txt").read_text(encoding="utf-8"), "file2")
+        self.assertEqual(res["path_mapping"][str(f1)], str(d / "002.txt"))
+        self.assertEqual(res["path_mapping"][str(f2)], str(d / "003.txt"))
+
+    # 回归测试：多后缀保留名、"."/".." 以及替换后仅剩扩展名的冲突拦截
+    def test_illegal_filename_and_empty_stem_checks(self) -> None:
+        self.assertTrue(has_illegal_filename_chars("CON.txt.bak"))
+        self.assertTrue(has_illegal_filename_chars("."))
+        self.assertTrue(has_illegal_filename_chars(".."))
+        self.assertEqual(sanitize_filename_part("CON.txt"), "_CON.txt")
+
+        f = self.tmp_root / "foo.txt"
+        f.write_text("hi", encoding="utf-8")
+        plan = plan_rename([f], {"find": "foo", "replace": "", "use_seq": False})
+        self.assertEqual(plan[0][1], ".txt")
+        conflicts = find_rename_conflicts(plan)
+        self.assertIn(0, conflicts)
 
 
 if __name__ == "__main__":

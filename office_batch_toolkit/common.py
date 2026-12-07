@@ -95,7 +95,7 @@ def sanitize_filename_part(text: Any, empty_fallback: str = "空白", max_len: i
     s = s.strip().rstrip(". ")
     if not s:
         return empty_fallback
-    if s.upper() in _RESERVED_NAMES:
+    if s.split(".")[0].strip().upper() in _RESERVED_NAMES:
         s = f"_{s}"
     if len(s) > max_len:
         s = s[:max_len].rstrip(". ") or empty_fallback
@@ -106,12 +106,15 @@ def has_illegal_filename_chars(filename: str) -> bool:
     """判断单个文件名（不含路径）是否包含非法字符或为 Windows 保留名。"""
     if not filename or not filename.strip():
         return True
+    stripped = filename.strip()
+    if stripped in (".", ".."):
+        return True
     if _ILLEGAL_FILENAME_RE.search(filename):
         return True
     if filename.endswith(".") or filename.endswith(" "):
         return True
-    stem = Path(filename).stem.upper()
-    if stem in _RESERVED_NAMES:
+    base_before_dot = stripped.split(".")[0].strip().upper()
+    if base_before_dot in _RESERVED_NAMES:
         return True
     return False
 

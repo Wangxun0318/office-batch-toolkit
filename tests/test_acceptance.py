@@ -13,6 +13,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import openpyxl
 from PIL import Image
@@ -734,6 +735,58 @@ class AcceptanceTestSuite(unittest.TestCase):
         res_u2 = undo_rename(real_used2)
         self.assertEqual(res_u2["ok"], 0)
         self.assertIn("已使用过", res_u2["failed"][0][1])
+
+    # 回归测试：回滚冲突保留恢复日志并上报 failed + 撤销改名失败时原子内容锁定 {"used": true}
+    def test_rollback_conflict_preserves_journal_and_undo_content_lock_fallback(self) -> None:
+        d = self.tmp_root / "rb_conflict_dir"
+        d.mkdir()
+        f1 = d / "alpha.txt"
+        f2 = d / "beta.txt"
+        f1.write_text("alpha", encoding="utf-8")
+        f2.write_text("beta", encoding="utf-8")
+
+        real_rename = __import__("os").rename
+        phase2_hit = {"count": 0}
+
+        def _flaky_rename(src: str, dst: str) -> None:
+            # 阶段 2 第一个文件落盘时，先模拟外部重建 alpha.txt 再抛错触发回滚
+            if Path(dst).name == "alpha_new.txt" and phase2_hit["count"] == 0:
+                phase2_hit["count"] += 1
+                f1.write_text("external_recreated", encoding="utf-8")
+                raise OSError("simulated phase2 failure")
+            real_rename(src, dst)
+
+        with patch("office_batch_toolkit.file_tools.os.rename", side_effect=_flaky_rename):
+            res = apply_rename([(str(f1), "alpha_new.txt"), (str(f2), "beta_new.txt")], None, in_place=True)
+
+        self.assertEqual(res["ok"], 0)
+        self.assertTrue(any("回滚冲突" in reason for _, reason in res["failed"]))
+        # 回滚有冲突时恢复日志必须保留，不得删除
+        self.assertEqual(len(list(d.glob(".__rename_journal_*.json"))), 1)
+
+        # 测试 undo_rename 在改名 .used.json 失败时兜底原子写入 {"used": true}
+        u_dir = self.tmp_root / "undo_lock_fallback"
+        u_dir.mkdir()
+        s = u_dir / "item.txt"
+        s.write_text("data", encoding="utf-8")
+        res_ok = apply_rename([(str(s), "item_new.txt")], None, in_place=True)
+        undo_p = Path(res_ok["undo_file"])
+
+        def _fail_used_rename(src: str, dst: str) -> None:
+            if ".used" in Path(dst).name:
+                raise PermissionError("locked by antivirus")
+            real_rename(src, dst)
+
+        with patch("office_batch_toolkit.file_tools.os.rename", side_effect=_fail_used_rename):
+            res_undo = undo_rename(undo_p)
+        self.assertEqual(res_undo["ok"], 1)
+        self.assertEqual(res_undo["failed"], [])
+        self.assertEqual(json.loads(undo_p.read_text(encoding="utf-8")), {"used": True})
+
+        # 再次调用被内容锁拦截
+        res_again = undo_rename(undo_p)
+        self.assertEqual(res_again["ok"], 0)
+        self.assertIn("已使用过", res_again["failed"][0][1])
 
 
 if __name__ == "__main__":

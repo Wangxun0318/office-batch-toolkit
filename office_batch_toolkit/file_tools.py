@@ -507,7 +507,8 @@ def apply_rename(
                     logger.error(reason, exc)
                     failed.append((Path(undo_path_str).name, reason))
 
-        _cleanup_journal()
+        if not failed:
+            _cleanup_journal()
 
     cancel_note = "原地改名已整体回滚" if in_place else "已完成结果已保留"
     log_file = logger.finish(ok_count, failed, cancelled=cancelled, cancel_note=cancel_note)
@@ -672,14 +673,20 @@ def undo_rename(
             os.rename(str(manifest_path), used_path_str)
             logger.info(f"撤销清单已标记为已使用：{Path(used_path_str).name}")
         except OSError as exc:
-            # 改名失败时兜底原地覆写 {"used": true} 锁定清单，防止重复使用
+            # 改名失败时兜底原地原子覆写 {"used": true} 锁定清单，防止重复使用
             locked_in_content = False
+            tmp_lock = manifest_path.with_suffix(".lock.tmp")
             try:
-                manifest_path.write_text(json.dumps({"used": True}, ensure_ascii=False), encoding="utf-8")
+                tmp_lock.write_text(json.dumps({"used": True}, ensure_ascii=False), encoding="utf-8")
+                os.replace(str(tmp_lock), str(manifest_path))
                 locked_in_content = True
                 logger.info(f"撤销清单改名失败，已通过内容标记失效：{manifest_path.name}")
             except OSError:
-                pass
+                try:
+                    if tmp_lock.exists():
+                        tmp_lock.unlink()
+                except OSError:
+                    pass
             if not locked_in_content:
                 reason = f"撤销已完成，但标记撤销清单失效失败（请勿再次使用 {manifest_path.name}）：{exc}"
                 logger.error(reason, exc)

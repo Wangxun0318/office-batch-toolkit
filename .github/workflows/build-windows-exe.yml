@@ -15,7 +15,6 @@ concurrency:
 jobs:
   build-exe:
     name: Test & Build OfficeBatchToolkit.exe
-    if: startsWith(github.ref, 'refs/tags/v') || !contains(github.event.head_commit.message, '[skip-main-ci]')
     runs-on: windows-latest
 
     steps:

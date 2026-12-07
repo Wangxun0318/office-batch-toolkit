@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import uuid
 from pathlib import Path
@@ -333,10 +334,19 @@ def apply_rename(
         unchanged_items: list[tuple[str, str]] = []
         journal_path = Path(resolved_out_dir) / f".__rename_journal_{make_timestamp()}_{uuid.uuid4().hex[:6]}.json"
 
-        def _write_journal(entries_staged: list[tuple[str, Path, Path, str, str]]) -> None:
+        def _write_journal(
+            entries_staged: list[tuple[str, Path, Path, str, str]],
+            committed_map: Optional[dict[str, str]] = None,
+        ) -> None:
             tmp_j = journal_path.with_suffix(".tmp")
+            cmap = committed_map or {}
             try:
-                payload = [{"orig": str(orig_p), "tmp": str(tmp_p)} for _, orig_p, tmp_p, _, _ in entries_staged]
+                payload = []
+                for _, orig_p, tmp_p, _, _ in entries_staged:
+                    item_dict: dict[str, str] = {"orig": str(orig_p), "tmp": str(tmp_p)}
+                    if str(orig_p) in cmap:
+                        item_dict["final"] = cmap[str(orig_p)]
+                    payload.append(item_dict)
                 with open(tmp_j, "w", encoding="utf-8") as jf:
                     json.dump(payload, jf, ensure_ascii=False)
                 os.replace(str(tmp_j), str(journal_path))
@@ -439,6 +449,7 @@ def apply_rename(
         # 阶段 2：落盘为最终文件名；任意取消或异常均触发整体回滚，确保不残留临时文件
         committed: list[tuple[Path, Path]] = []
         committed_records: list[tuple[str, str, str, str, bool]] = []
+        committed_map: dict[str, str] = {}
         rollback_triggered = False
 
         if not cancelled:
@@ -456,6 +467,8 @@ def apply_rename(
                     os.rename(str(tmp_path), final_path)
                     committed.append((src_path, Path(final_path)))
                     committed_records.append((src_str, final_path, orig_name, new_name, renamed_conflict))
+                    committed_map[str(src_path)] = final_path
+                    _write_journal(staged, committed_map)
                 except Exception as exc:
                     reason = f"重命名失败（已整体回滚）：{exc}"
                     logger.error(f"{orig_name} -> {reason}", exc)
@@ -511,7 +524,7 @@ def apply_rename(
 
 
 def recover_crashed_renames(directory: str | os.PathLike[str]) -> dict[str, Any]:
-    """扫描目录中因异常崩溃残留的 .__rename_journal_*.json，自动将 .__tmp_rename_* 恢复为原文件名。"""
+    """扫描目录中因异常崩溃残留的 .__rename_journal_*.json，将阶段 1 临时文件与阶段 2 已落盘文件统一恢复为原名。"""
     target_dir = Path(directory).expanduser().resolve()
     restored = 0
     failed: list[tuple[str, str]] = []
@@ -526,29 +539,52 @@ def recover_crashed_renames(directory: str | os.PathLike[str]) -> dict[str, Any]
             failed.append((jpath.name, f"读取恢复日志失败：{exc}"))
             continue
         all_clean = True
+        pending_restore: list[tuple[Path, Path]] = []
         if isinstance(items, list):
+            # 第一步：把阶段 2 已落盘的 final 文件先统一移至临时名（避免链式/互换恢复冲突）
             for entry in items:
                 if not isinstance(entry, dict):
                     continue
                 orig_p = Path(str(entry.get("orig", "")))
                 tmp_p = Path(str(entry.get("tmp", "")))
-                if tmp_p.exists():
-                    if orig_p.exists():
-                        all_clean = False
-                        failed.append((tmp_p.name, f"目标原名已存在，无法自动恢复：{orig_p.name}"))
-                    else:
+                final_raw = entry.get("final")
+                if final_raw:
+                    final_p = Path(str(final_raw))
+                    if final_p.exists():
+                        rb_tmp = final_p.parent / f".__tmp_rec_{uuid.uuid4().hex}{orig_p.suffix}"
                         try:
-                            os.rename(str(tmp_p), str(orig_p))
-                            restored += 1
+                            os.rename(str(final_p), str(rb_tmp))
+                            pending_restore.append((rb_tmp, orig_p))
                         except Exception as exc:
                             all_clean = False
-                            failed.append((tmp_p.name, f"恢复原名失败：{exc}"))
+                            failed.append((final_p.name, f"阶段 2 暂存恢复失败：{exc}"))
+                        continue
+                if tmp_p.exists():
+                    pending_restore.append((tmp_p, orig_p))
+
+            # 第二步：统一将临时文件恢复为原文件名
+            for cur_tmp, orig_p in pending_restore:
+                if not cur_tmp.exists():
+                    continue
+                if orig_p.exists():
+                    all_clean = False
+                    failed.append((cur_tmp.name, f"目标原名已存在，无法自动恢复：{orig_p.name}"))
+                else:
+                    try:
+                        os.rename(str(cur_tmp), str(orig_p))
+                        restored += 1
+                    except Exception as exc:
+                        all_clean = False
+                        failed.append((cur_tmp.name, f"恢复原名失败：{exc}"))
         if all_clean:
             try:
                 jpath.unlink()
             except OSError:
                 pass
     return make_result(restored, failed, str(target_dir))
+
+
+_USED_UNDO_MANIFEST_RE = re.compile(r"\.used(_\d+)?\.json$", re.IGNORECASE)
 
 
 def undo_rename(
@@ -568,13 +604,17 @@ def undo_rename(
         log_file = logger.finish(0, failed)
         return make_result(0, failed, out_dir, log_file=log_file)
 
-    if manifest_path.name.endswith(".used.json"):
+    if _USED_UNDO_MANIFEST_RE.search(manifest_path.name):
         failed.append((manifest_path.name, "该撤销清单已使用过并失效，请勿重复使用旧清单"))
         log_file = logger.finish(0, failed)
         return make_result(0, failed, out_dir, log_file=log_file)
 
     try:
         entries = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if isinstance(entries, dict) and entries.get("used"):
+            failed.append((manifest_path.name, "该撤销清单已使用过并失效，请勿重复使用旧清单"))
+            log_file = logger.finish(0, failed)
+            return make_result(0, failed, out_dir, log_file=log_file)
         if not isinstance(entries, list) or not entries:
             raise ValueError("撤销清单内容为空或格式不正确")
     except Exception as exc:
@@ -607,7 +647,7 @@ def undo_rename(
         cancel_event=cancel_event,
         write_undo=False,
     )
-    # 撤销全部成功后将清单改名为 .used.json 标记失效，防止日后误用旧清单覆盖新改名
+    # 撤销全部成功后先将清单改名为 .used.json 标记失效，防止日后误用旧清单覆盖新改名
     if int(res.get("ok", 0)) > 0 and not res.get("failed") and not res.get("cancelled"):
         used_path = manifest_path.with_name(manifest_path.stem + ".used.json")
         used_path_str, _ = resolve_unique_path(used_path, logger=logger)
@@ -615,7 +655,9 @@ def undo_rename(
             os.rename(str(manifest_path), used_path_str)
             logger.info(f"撤销清单已标记为已使用：{Path(used_path_str).name}")
         except OSError as exc:
-            logger.warn(f"标记撤销清单失效失败：{exc}")
+            reason = f"撤销已完成，但标记撤销清单失效失败（请勿再次使用 {manifest_path.name}）：{exc}"
+            logger.error(reason, exc)
+            res["failed"].append((manifest_path.name, reason))
 
     logger.info(f"撤销完成：恢复 {res.get('ok', 0)} 个文件，失败 {len(res.get('failed', []))} 个。")
     logger.finish(int(res.get("ok", 0)), list(res.get("failed", [])), cancelled=bool(res.get("cancelled")))

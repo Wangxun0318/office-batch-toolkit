@@ -626,18 +626,39 @@ class AcceptanceTestSuite(unittest.TestCase):
         self.assertEqual(res_reuse["ok"], 0)
         self.assertIn("已使用过", res_reuse["failed"][0][1])
 
-        # 3. 模拟崩溃残留 .__rename_journal_*.json 与 .__tmp_rename_*，recover_crashed_renames 应自动恢复并清理日志
+        # .used_2.json 也必须被失效守卫拦截
+        used2 = d / "rename_undo_dup.used_2.json"
+        used2.write_text("[]", encoding="utf-8")
+        res_reuse2 = undo_rename(used2)
+        self.assertEqual(res_reuse2["ok"], 0)
+        self.assertIn("已使用过", res_reuse2["failed"][0][1])
+
+        # 3. 模拟阶段 2 中途崩溃（1 个已落盘 final，1 个仍在 tmp），recover_crashed_renames 应整体恢复并清理日志
         tmp_f = d / ".__tmp_rename_deadbeef.txt"
         orig_f = d / "recovered_orig.txt"
         tmp_f.write_text("saved_data", encoding="utf-8")
+
+        final_f2 = d / "committed_final.txt"
+        orig_f2 = d / "recovered_orig2.txt"
+        final_f2.write_text("committed_data", encoding="utf-8")
+
         journal_f = d / ".__rename_journal_20261207_000000.json"
-        journal_f.write_text(json.dumps([{"orig": str(orig_f), "tmp": str(tmp_f)}]), encoding="utf-8")
+        journal_f.write_text(
+            json.dumps(
+                [
+                    {"orig": str(orig_f), "tmp": str(tmp_f)},
+                    {"orig": str(orig_f2), "tmp": str(d / ".__tmp_rename_gone.txt"), "final": str(final_f2)},
+                ]
+            ),
+            encoding="utf-8",
+        )
         rec = recover_crashed_renames(d)
-        self.assertEqual(rec["ok"], 1)
+        self.assertEqual(rec["ok"], 2)
         self.assertEqual(rec["failed"], [])
-        self.assertTrue(orig_f.exists())
         self.assertEqual(orig_f.read_text(encoding="utf-8"), "saved_data")
+        self.assertEqual(orig_f2.read_text(encoding="utf-8"), "committed_data")
         self.assertFalse(tmp_f.exists())
+        self.assertFalse(final_f2.exists())
         self.assertFalse(journal_f.exists())
 
         # 4. 图片批量超过 MAX_BATCH_IMAGES 张数上限应直接拦截

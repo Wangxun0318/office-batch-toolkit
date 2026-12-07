@@ -334,12 +334,19 @@ def apply_rename(
         journal_path = Path(resolved_out_dir) / f".__rename_journal_{make_timestamp()}_{uuid.uuid4().hex[:6]}.json"
 
         def _write_journal(entries_staged: list[tuple[str, Path, Path, str, str]]) -> None:
+            tmp_j = journal_path.with_suffix(".tmp")
             try:
                 payload = [{"orig": str(orig_p), "tmp": str(tmp_p)} for _, orig_p, tmp_p, _, _ in entries_staged]
-                with open(journal_path, "w", encoding="utf-8") as jf:
+                with open(tmp_j, "w", encoding="utf-8") as jf:
                     json.dump(payload, jf, ensure_ascii=False)
-            except OSError:
-                pass
+                os.replace(str(tmp_j), str(journal_path))
+            except OSError as exc:
+                logger.warn(f"写入崩溃恢复日志失败：{exc}")
+                try:
+                    if tmp_j.exists():
+                        tmp_j.unlink()
+                except OSError:
+                    pass
 
         def _cleanup_journal() -> None:
             try:
@@ -369,8 +376,13 @@ def apply_rename(
                     rollback_temps.append((tmp_p, orig_p))
             for tmp_p, orig_p in rollback_temps:
                 try:
-                    if tmp_p.exists() and not orig_p.exists():
-                        os.rename(str(tmp_p), str(orig_p))
+                    if tmp_p.exists():
+                        if orig_p.exists():
+                            reason = f"回滚冲突：原文件名已被外部重建，临时文件保留在 {tmp_p.name}"
+                            logger.error(reason)
+                            failed.append((orig_p.name, reason))
+                        else:
+                            os.rename(str(tmp_p), str(orig_p))
                 except Exception as rb_exc:
                     reason = f"回滚恢复失败（临时文件残留 {tmp_p.name}）：{rb_exc}"
                     logger.error(reason, rb_exc)

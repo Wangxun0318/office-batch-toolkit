@@ -22,6 +22,7 @@ from office_batch_toolkit.app import _collect_files_from_paths
 from office_batch_toolkit.common import TaskLogger, has_illegal_filename_chars, sanitize_filename_part
 from office_batch_toolkit.excel_tools import merge_excels, split_excel
 from office_batch_toolkit.file_tools import (
+    MAX_BATCH_IMAGES,
     apply_rename,
     find_rename_conflicts,
     find_rename_warnings,
@@ -593,6 +594,36 @@ class AcceptanceTestSuite(unittest.TestCase):
         res_img2 = resize_images([img_p], {"size": 200}, 85, self.tmp_root / "out_bad_dict", None)
         self.assertEqual(res_img2["ok"], 0)
         self.assertIn("mode", res_img2["failed"][0][1])
+
+    # 回归测试：原地改名执行前冲突复核、撤销不二次生成清单、图片单次张数上限
+    def test_in_place_precheck_undo_no_secondary_manifest_and_image_batch_cap(self) -> None:
+        d = self.tmp_root / "precheck_dir"
+        d.mkdir()
+        src = d / "src.txt"
+        existing = d / "target.txt"
+        src.write_text("source", encoding="utf-8")
+        existing.write_text("keep", encoding="utf-8")
+
+        # 1. 绕过预览直接调用 apply_rename(in_place=True)，执行前复核应拦截且不修改任何文件
+        res_block = apply_rename([(str(src), "target.txt")], None, in_place=True)
+        self.assertEqual(res_block["ok"], 0)
+        self.assertTrue(any("执行前复核失败" in reason for _, reason in res_block["failed"]))
+        self.assertEqual(src.read_text(encoding="utf-8"), "source")
+        self.assertEqual(existing.read_text(encoding="utf-8"), "keep")
+
+        # 2. 正常原地改名后执行 undo_rename，不应再次生成第二个 rename_undo_*.json
+        res_ok = apply_rename([(str(src), "renamed.txt")], None, in_place=True)
+        self.assertEqual(res_ok["ok"], 1)
+        res_undo = undo_rename(res_ok["undo_file"])
+        self.assertEqual(res_undo["ok"], 1)
+        self.assertEqual(res_undo["undo_file"], "")
+        self.assertEqual(len(list(d.glob("rename_undo_*.json"))), 1)
+
+        # 3. 图片批量超过 MAX_BATCH_IMAGES 张数上限应直接拦截
+        fake_imgs = [d / f"img_{i}.jpg" for i in range(MAX_BATCH_IMAGES + 1)]
+        res_cap = resize_images(fake_imgs, "compress_only", 85, self.tmp_root / "out_cap", None)
+        self.assertEqual(res_cap["ok"], 0)
+        self.assertIn(str(MAX_BATCH_IMAGES), res_cap["failed"][0][1])
 
 
 if __name__ == "__main__":

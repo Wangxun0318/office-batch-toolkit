@@ -509,7 +509,8 @@ def apply_rename(
 
         _cleanup_journal()
 
-    log_file = logger.finish(ok_count, failed, cancelled=cancelled)
+    cancel_note = "原地改名已整体回滚" if in_place else "已完成结果已保留"
+    log_file = logger.finish(ok_count, failed, cancelled=cancelled, cancel_note=cancel_note)
     return make_result(
         ok=ok_count,
         failed=failed,
@@ -548,8 +549,7 @@ def recover_crashed_renames(directory: str | os.PathLike[str]) -> dict[str, Any]
         all_clean = True
         pending_restore: list[tuple[Path, Path]] = []
         if isinstance(items, list):
-            journal_updated = False
-            # 第一步：把阶段 2 已落盘的 final 文件先统一移至临时名，并立即回写日志确保二次崩溃仍幂等可恢复
+            # 第一步：把阶段 2 已落盘的 final 文件逐个移至临时名，并每步立即原子回写日志
             for entry in items:
                 if not isinstance(entry, dict):
                     continue
@@ -564,7 +564,13 @@ def recover_crashed_renames(directory: str | os.PathLike[str]) -> dict[str, Any]
                             os.rename(str(final_p), str(rb_tmp))
                             entry["tmp"] = str(rb_tmp)
                             entry.pop("final", None)
-                            journal_updated = True
+                            tmp_j = jpath.with_suffix(".tmp")
+                            try:
+                                with open(tmp_j, "w", encoding="utf-8") as jf:
+                                    json.dump(items, jf, ensure_ascii=False)
+                                os.replace(str(tmp_j), str(jpath))
+                            except OSError:
+                                pass
                             pending_restore.append((rb_tmp, orig_p))
                         except Exception as exc:
                             all_clean = False
@@ -572,15 +578,6 @@ def recover_crashed_renames(directory: str | os.PathLike[str]) -> dict[str, Any]
                         continue
                 if tmp_p.exists():
                     pending_restore.append((tmp_p, orig_p))
-
-            if journal_updated:
-                tmp_j = jpath.with_suffix(".tmp")
-                try:
-                    with open(tmp_j, "w", encoding="utf-8") as jf:
-                        json.dump(items, jf, ensure_ascii=False)
-                    os.replace(str(tmp_j), str(jpath))
-                except OSError:
-                    pass
 
             # 第二步：统一将临时文件恢复为原文件名
             for cur_tmp, orig_p in pending_restore:
@@ -675,12 +672,26 @@ def undo_rename(
             os.rename(str(manifest_path), used_path_str)
             logger.info(f"撤销清单已标记为已使用：{Path(used_path_str).name}")
         except OSError as exc:
-            reason = f"撤销已完成，但标记撤销清单失效失败（请勿再次使用 {manifest_path.name}）：{exc}"
-            logger.error(reason, exc)
-            res["failed"].append((manifest_path.name, reason))
+            # 改名失败时兜底原地覆写 {"used": true} 锁定清单，防止重复使用
+            locked_in_content = False
+            try:
+                manifest_path.write_text(json.dumps({"used": True}, ensure_ascii=False), encoding="utf-8")
+                locked_in_content = True
+                logger.info(f"撤销清单改名失败，已通过内容标记失效：{manifest_path.name}")
+            except OSError:
+                pass
+            if not locked_in_content:
+                reason = f"撤销已完成，但标记撤销清单失效失败（请勿再次使用 {manifest_path.name}）：{exc}"
+                logger.error(reason, exc)
+                res["failed"].append((manifest_path.name, reason))
 
     logger.info(f"撤销完成：恢复 {res.get('ok', 0)} 个文件，失败 {len(res.get('failed', []))} 个。")
-    logger.finish(int(res.get("ok", 0)), list(res.get("failed", [])), cancelled=bool(res.get("cancelled")))
+    logger.finish(
+        int(res.get("ok", 0)),
+        list(res.get("failed", [])),
+        cancelled=bool(res.get("cancelled")),
+        cancel_note="撤销已整体回滚",
+    )
     return res
 
 

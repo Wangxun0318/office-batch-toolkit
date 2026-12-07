@@ -257,8 +257,14 @@ class TaskLogger:
             if tb:
                 self._write_line(tb)
 
-    def finish(self, ok: int, failed: list[tuple[str, str]], cancelled: bool = False) -> str:
-        status = "已取消（已完成结果已保留）" if cancelled else "已完成"
+    def finish(
+        self,
+        ok: int,
+        failed: list[tuple[str, str]],
+        cancelled: bool = False,
+        cancel_note: str = "已完成结果已保留",
+    ) -> str:
+        status = f"已取消（{cancel_note}）" if cancelled else "已完成"
         self.info(f"任务状态：{status} | 成功：{ok} | 失败：{len(failed)}")
         for fname, reason in failed:
             self.warn(f"失败项：{fname} -> {reason}")

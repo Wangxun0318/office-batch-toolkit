@@ -680,7 +680,7 @@ def merge_excels(
         emit_progress(progress_cb, idx, total, fname)
 
     if cancelled or ok_files == 0 or base_header is None:
-        log_file = logger.finish(0, failed, cancelled=cancelled)
+        log_file = logger.finish(0, failed, cancelled=cancelled, cancel_note="未生成残缺合并文件")
         return make_result(
             0,
             failed,

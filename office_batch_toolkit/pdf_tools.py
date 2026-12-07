@@ -216,7 +216,7 @@ def merge_pdfs(
 
     if cancelled or ok_count == 0:
         writer.close()
-        log_file = logger.finish(0, failed, cancelled=cancelled)
+        log_file = logger.finish(0, failed, cancelled=cancelled, cancel_note="未生成残缺合并文件")
         return make_result(0, failed, resolved_out_dir, total_pages=0, cancelled=cancelled, log_file=log_file)
 
     desired_name = f"合并_{make_timestamp()}.pdf"

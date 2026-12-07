@@ -1726,9 +1726,15 @@ class OfficeBatchApp:
         if self._cancel_event is not None and self._is_running:
             self._cancel_event.set()
             if hasattr(self, "_active_bar"):
-                self._active_bar["status_var"].set(
-                    "正在取消任务，当前文件读写完成后立即停止（已完成的结果会保留）..."
-                )
+                if (self._active_task_kind == "rename" and self._active_rename_in_place) or (
+                    self._active_task_kind == "rename_undo"
+                ):
+                    msg = "正在取消任务，当前步骤完成后将整体回滚原文件..."
+                elif self._active_task_kind in ("excel_merge", "pdf_merge"):
+                    msg = "正在取消任务，当前文件读取完成后停止（不会生成残缺合并文件）..."
+                else:
+                    msg = "正在取消任务，当前文件读写完成后立即停止（已完成的结果会保留）..."
+                self._active_bar["status_var"].set(msg)
                 self._active_bar["cancel_btn"].configure(state="disabled")
 
     def _poll_queue(self) -> None:
@@ -1796,8 +1802,8 @@ class OfficeBatchApp:
                     cancelled = bool(payload.get("cancelled"))
                     is_in_place_rename = self._active_task_kind == "rename" and self._active_rename_in_place
                     if cancelled:
-                        if is_in_place_rename:
-                            self._active_bar["status_var"].set("已取消：原地改名已整体回滚，原文件未变动")
+                        if is_in_place_rename or self._active_task_kind == "rename_undo":
+                            self._active_bar["status_var"].set("已取消：已整体回滚，原文件未变动")
                         elif self._active_task_kind in ("excel_merge", "pdf_merge"):
                             self._active_bar["status_var"].set("已取消：合并任务已中止，未生成残缺文件")
                         else:
@@ -1849,8 +1855,10 @@ class OfficeBatchApp:
         body.pack(fill="both", expand=True)
 
         if cancelled:
-            if self._active_task_kind == "rename" and self._active_rename_in_place:
-                headline = "任务已取消（原地改名已整体回滚，原文件未变动）"
+            if (self._active_task_kind == "rename" and self._active_rename_in_place) or (
+                self._active_task_kind == "rename_undo"
+            ):
+                headline = "任务已取消（已整体回滚，原文件未变动）"
             elif self._active_task_kind in ("excel_merge", "pdf_merge"):
                 headline = "任务已取消（未生成残缺合并文件）"
             else:

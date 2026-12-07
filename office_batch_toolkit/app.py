@@ -188,10 +188,13 @@ class _WindowsDropHook:
         self._new_wndproc = None
 
 
-def _collect_files_from_paths(paths: list[str], allowed_exts: Optional[set[str]] = None) -> list[str]:
-    """递归展开传入的文件与文件夹路径，返回去重保序的文件路径列表。"""
+def _collect_files_with_skipped(
+    paths: list[str], allowed_exts: Optional[set[str]] = None
+) -> tuple[list[str], int]:
+    """递归展开传入的文件与文件夹路径，返回 (去重保序的文件路径列表, 被扩展名过滤掉的文件数)。"""
     collected: list[str] = []
     seen: set[str] = set()
+    skipped = 0
     for raw in paths:
         p = Path(raw)
         if not p.exists():
@@ -201,6 +204,7 @@ def _collect_files_from_paths(paths: list[str], allowed_exts: Optional[set[str]]
                 if not child.is_file():
                     continue
                 if allowed_exts is not None and child.suffix.lower() not in allowed_exts:
+                    skipped += 1
                     continue
                 key = str(child.resolve()).lower()
                 if key not in seen:
@@ -208,11 +212,18 @@ def _collect_files_from_paths(paths: list[str], allowed_exts: Optional[set[str]]
                     collected.append(str(child.resolve()))
         elif p.is_file():
             if allowed_exts is not None and p.suffix.lower() not in allowed_exts:
+                skipped += 1
                 continue
             key = str(p.resolve()).lower()
             if key not in seen:
                 seen.add(key)
                 collected.append(str(p.resolve()))
+    return collected, skipped
+
+
+def _collect_files_from_paths(paths: list[str], allowed_exts: Optional[set[str]] = None) -> list[str]:
+    """递归展开传入的文件与文件夹路径，返回去重保序的文件路径列表。"""
+    collected, _ = _collect_files_with_skipped(paths, allowed_exts=allowed_exts)
     return collected
 
 
@@ -541,7 +552,7 @@ class OfficeBatchApp:
 
         ttk.Label(
             param_box,
-            text="提示：公式单元格仅保留计算缓存值，不重新计算；不支持带宏的 .xlsm 文件。",
+            text="提示：公式单元格仅保留计算缓存值；拆分不保留合并单元格/条件格式/图表；不支持 .xlsm。",
             style="Hint.TLabel",
         ).pack(anchor="w", pady=(6, 0))
 
@@ -570,7 +581,7 @@ class OfficeBatchApp:
 
     def _excel_add_paths(self, paths: list[str]) -> None:
         exts = SUPPORTED_SPLIT_EXTS if self.excel_mode_var.get() == "split" else SUPPORTED_MERGE_EXTS
-        files = _collect_files_from_paths(paths, allowed_exts=exts)
+        files, skipped = _collect_files_with_skipped(paths, allowed_exts=exts)
         if not files:
             messagebox.showinfo("提示", "未找到可处理的 .xlsx / .xls / .csv 文件（不支持 .xlsm）。")
             return
@@ -590,6 +601,8 @@ class OfficeBatchApp:
                     self.excel_files.append(f)
                     existing.add(f.lower())
         self._excel_refresh_tree()
+        if skipped > 0 and hasattr(self, "excel_bar") and not self._is_running:
+            self.excel_bar["status_var"].set(f"已添加文件（自动跳过 {skipped} 个非表格文件）")
 
     def _excel_add_files(self) -> None:
         filetypes = [("表格文件", "*.xlsx *.xls *.csv"), ("所有文件", "*.*")]
@@ -819,7 +832,7 @@ class OfficeBatchApp:
         ttk.Label(self.pdf_merge_params, textvariable=self.pdf_merge_summary_var).pack(anchor="w")
         ttk.Label(
             self.pdf_merge_params,
-            text="加密或损坏的 PDF 将自动跳过并记录到日志，不会中断其他文件合并；原稿页面画质无损保留。",
+            text="加密或损坏的 PDF 将自动跳过并记入日志；保留原稿页面、元数据与文件书签（交互表单可能不完整）。",
             style="Hint.TLabel",
         ).pack(anchor="w", pady=(4, 0))
 
@@ -956,7 +969,7 @@ class OfficeBatchApp:
             self.pdf_split_info_var.set(f"当前待拆分：{name}（{err or '无法读取'}）")
 
     def _pdf_add_paths(self, paths: list[str]) -> None:
-        files = _collect_files_from_paths(paths, allowed_exts={".pdf"})
+        files, skipped = _collect_files_with_skipped(paths, allowed_exts={".pdf"})
         if not files:
             messagebox.showinfo("提示", "未找到 .pdf 文件。")
             return
@@ -975,6 +988,8 @@ class OfficeBatchApp:
                     self.pdf_files.append(f)
                     existing.add(f.lower())
         self._pdf_refresh_tree()
+        if skipped > 0 and hasattr(self, "pdf_bar") and not self._is_running:
+            self.pdf_bar["status_var"].set(f"已添加 PDF（自动跳过 {skipped} 个非 PDF 文件）")
 
     def _pdf_add_files(self) -> None:
         filetypes = [("PDF 文件", "*.pdf"), ("所有文件", "*.*")]
@@ -1161,6 +1176,7 @@ class OfficeBatchApp:
             self.rn_seq_pos_var,
             self.rn_ext_case_var,
             self.rn_in_place_var,
+            self.rn_out_dir_var,
         ):
             var.trace_add("write", lambda *_args: self._invalidate_rename_preview())
 
@@ -1277,6 +1293,8 @@ class OfficeBatchApp:
             seq_digits = int(self.rn_seq_digits_var.get())
         except Exception as exc:
             raise ValueError("序号起始值与位数必须是整数。") from exc
+        if seq_start < 0:
+            raise ValueError("序号起始值不能为负数。")
         if seq_digits < 1:
             raise ValueError("序号位数必须大于等于 1。")
         return {
@@ -1302,8 +1320,14 @@ class OfficeBatchApp:
             messagebox.showwarning("规则有误", str(exc))
             return
 
-        plan = plan_rename(self.rename_files, rules)
-        conflicts = find_rename_conflicts(plan, in_place=bool(self.rn_in_place_var.get()))
+        try:
+            plan = plan_rename(self.rename_files, rules)
+        except ValueError as exc:
+            messagebox.showwarning("规则有误", str(exc))
+            return
+        in_place = bool(self.rn_in_place_var.get())
+        out_dir = None if in_place else (self.rn_out_dir_var.get().strip() or None)
+        conflicts = find_rename_conflicts(plan, in_place=in_place, out_dir=out_dir)
 
         self.rename_tree.delete(*self.rename_tree.get_children())
         for idx, (src_str, new_name) in enumerate(plan):
@@ -1467,7 +1491,7 @@ class OfficeBatchApp:
         self.image_count_var.set(f"已选 {len(self.image_files)} 张图片（原总大小 {format_bytes(total_bytes)}）")
 
     def _image_add_paths(self, paths: list[str]) -> None:
-        files = _collect_files_from_paths(paths, allowed_exts=SUPPORTED_IMAGE_EXTS)
+        files, skipped = _collect_files_with_skipped(paths, allowed_exts=SUPPORTED_IMAGE_EXTS)
         if not files:
             messagebox.showinfo("提示", "未找到支持的图片文件（JPG / PNG / BMP / WebP）。")
             return
@@ -1477,6 +1501,8 @@ class OfficeBatchApp:
                 self.image_files.append(f)
                 existing.add(f.lower())
         self._image_refresh_tree()
+        if skipped > 0 and hasattr(self, "image_bar") and not self._is_running:
+            self.image_bar["status_var"].set(f"已添加图片（自动跳过 {skipped} 个不支持格式的文件）")
 
     def _image_add_files(self) -> None:
         chosen = filedialog.askopenfilenames(
@@ -1772,8 +1798,11 @@ class OfficeBatchApp:
             summary_lines.append(
                 f"• 体积变化：{format_bytes(orig_b)} → {format_bytes(new_b)}（节省 {ratio:.1f}%）"
             )
-        elif self._active_task_kind == "rename" and result.get("conflicts"):
-            summary_lines.append(f"• 重名防覆盖：已自动追加序号 {len(result['conflicts'])} 个（详见 log.txt）")
+        elif self._active_task_kind == "rename":
+            if result.get("conflicts"):
+                summary_lines.append(f"• 重名防覆盖：已自动追加序号 {len(result['conflicts'])} 个（详见 log.txt）")
+            if result.get("undo_file"):
+                summary_lines.append(f"• 原地改名撤销清单：{Path(str(result['undo_file'])).name}")
 
         ttk.Label(body, text="\n".join(summary_lines), justify="left", wraplength=480).pack(anchor="w")
 

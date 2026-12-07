@@ -28,6 +28,7 @@ from .common import (
 SUPPORTED_SPLIT_EXTS = {".xlsx", ".xls", ".csv"}
 SUPPORTED_MERGE_EXTS = {".xlsx", ".xls", ".csv"}
 MAX_MERGE_ROWS = 1_000_000
+MAX_SPLIT_GROUPS = 1_000
 
 
 def _trim_trailing_empty(values: list[Any]) -> list[Any]:
@@ -48,20 +49,36 @@ def _is_row_empty(row: list[Any]) -> bool:
 
 
 def _read_csv_rows(src: Path, logger: Optional[TaskLogger] = None) -> list[list[Any]]:
-    """读取 CSV：优先 UTF-8（含 BOM），失败时回退 GBK/GB18030 并记日志。"""
-    encodings = [("utf-8-sig", False), ("gbk", True), ("gb18030", True)]
+    """读取 CSV：优先 UTF-8（含 BOM），失败时依次回退 UTF-16 / GBK / GB18030，并自动嗅探分隔符。"""
+    encodings = [("utf-8-sig", False), ("utf-16", True), ("gbk", True), ("gb18030", True)]
     last_err: Optional[Exception] = None
     for enc, is_fallback in encodings:
         try:
             with open(src, "r", encoding=enc, newline="") as f:
-                rows = [list(r) for r in csv.reader(f)]
+                sample = f.read(4096)
+                if "\x00" in sample and enc != "utf-16":
+                    # 含 NUL 字节说明可能是 UTF-16 文件，换编码重试
+                    raise UnicodeDecodeError(enc, b"", 0, 1, "unexpected NUL byte")
+                f.seek(0)
+                delimiter = ","
+                if sample.strip():
+                    try:
+                        dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
+                        if dialect.delimiter in (",", ";", "\t"):
+                            delimiter = dialect.delimiter
+                    except csv.Error:
+                        delimiter = ","
+                rows = [list(r) for r in csv.reader(f, delimiter=delimiter)]
             if is_fallback and logger is not None:
                 logger.info(f"CSV 文件「{src.name}」UTF-8 解码失败，已自动回退使用 {enc.upper()} 读取。")
+            if delimiter != "," and logger is not None:
+                delim_label = "制表符(Tab)" if delimiter == "\t" else f"「{delimiter}」"
+                logger.info(f"CSV 文件「{src.name}」已自动识别分隔符：{delim_label}。")
             return rows
-        except UnicodeDecodeError as exc:
+        except (UnicodeDecodeError, UnicodeError) as exc:
             last_err = exc
             continue
-    raise ValueError(f"无法识别 CSV 文件编码（已尝试 UTF-8 与 GBK）：{src.name}") from last_err
+    raise ValueError(f"无法识别 CSV 文件编码（已尝试 UTF-8 / UTF-16 / GBK）：{src.name}") from last_err
 
 
 def _read_xls_sheets(src: Path) -> list[str]:
@@ -247,6 +264,7 @@ def split_excel(
     *,
     header_row: int = 1,
     payslip_mode: bool = False,
+    max_groups: int = MAX_SPLIT_GROUPS,
     cancel_event: Any = None,
 ) -> dict[str, Any]:
     """F-01：按指定列拆分工作表。
@@ -406,6 +424,16 @@ def split_excel(
 
     base_stem = sanitize_filename_part(src_path.stem, empty_fallback="拆分结果")
     total_groups = len(groups)
+    if max_groups > 0 and total_groups > max_groups:
+        reason = (
+            f"按「{target_key}」列拆分将生成 {total_groups} 个文件，超过单次上限 {max_groups} 个"
+            "（请确认是否误选了唯一编号或身份证号列）"
+        )
+        logger.warn(reason)
+        failed.append((fname, reason))
+        log_file = logger.finish(0, failed)
+        return make_result(0, failed, resolved_out_dir, log_file=log_file)
+
     ok_count = 0
     total_data_rows = 0
     cancelled = False
@@ -596,22 +624,36 @@ def merge_excels(
             emit_progress(progress_cb, idx, total, fname)
             continue
 
+        col_order: Optional[list[int]] = None
         if base_header is None:
             base_header = cur_header
             logger.info(f"基准表头（来自 {fname}）：{base_header}")
         elif cur_header != base_header:
-            reason = _describe_header_diff(base_header, cur_header)
-            logger.warn(f"跳过 {fname}：{reason}")
-            failed.append((fname, reason))
-            emit_progress(progress_cb, idx, total, fname)
-            continue
+            # 列名集合完全一致且无重复列名时，按列名自动对齐列顺序
+            if (
+                len(cur_header) == len(base_header)
+                and len(set(cur_header)) == len(cur_header)
+                and set(cur_header) == set(base_header)
+            ):
+                col_index_map = {name: i for i, name in enumerate(cur_header)}
+                col_order = [col_index_map[name] for name in base_header]
+                logger.info(f"文件 {fname} 列顺序与基准不同，已按列名自动对齐合并。")
+            else:
+                reason = _describe_header_diff(base_header, cur_header)
+                logger.warn(f"跳过 {fname}：{reason}")
+                failed.append((fname, reason))
+                emit_progress(progress_cb, idx, total, fname)
+                continue
 
         col_count = len(base_header)
         file_rows: list[list[Any]] = []
         for raw_r in rows[1:]:
-            row_slice = list(raw_r[:col_count])
-            if len(row_slice) < col_count:
-                row_slice.extend([None] * (col_count - len(row_slice)))
+            if col_order is not None:
+                row_slice = [raw_r[c_idx] if c_idx < len(raw_r) else None for c_idx in col_order]
+            else:
+                row_slice = list(raw_r[:col_count])
+                if len(row_slice) < col_count:
+                    row_slice.extend([None] * (col_count - len(row_slice)))
             if _is_row_empty(row_slice):
                 continue
             if add_source_col:
@@ -637,7 +679,7 @@ def merge_excels(
         logger.info(f"已读取 {fname}：{len(file_rows)} 行数据")
         emit_progress(progress_cb, idx, total, fname)
 
-    if ok_files == 0 or base_header is None:
+    if cancelled or ok_files == 0 or base_header is None:
         log_file = logger.finish(0, failed, cancelled=cancelled)
         return make_result(
             0,

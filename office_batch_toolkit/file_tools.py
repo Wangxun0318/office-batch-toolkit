@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import uuid
@@ -19,10 +20,14 @@ from .common import (
     has_illegal_filename_chars,
     is_cancelled,
     make_result,
+    make_timestamp,
     resolve_unique_path,
 )
 
 SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+MAX_IMAGE_FILE_BYTES = 100 * 1024 * 1024  # 单张图片 100 MB 上限
+MAX_IMAGE_PIXELS = 89_478_485  # ~89.5MP（与 Pillow 默认解压炸弹阈值一致）
+MAX_WINDOWS_PATH_LEN = 255
 
 
 def plan_rename(
@@ -54,14 +59,25 @@ def plan_rename(
     else:
         use_seq = any(k in cfg for k in ("seq_start", "seq_digits", "seq_pos"))
 
+    raw_start = cfg.get("seq_start", 1)
+    if isinstance(raw_start, bool) or (isinstance(raw_start, float) and not raw_start.is_integer()):
+        raise ValueError("起始序号必须是大于等于 0 的整数。")
     try:
-        seq_start = int(cfg.get("seq_start", 1))
-    except (TypeError, ValueError):
-        seq_start = 1
+        seq_start = int(str(raw_start).strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError("起始序号必须是大于等于 0 的整数。") from exc
+    if seq_start < 0:
+        raise ValueError("起始序号不能为负数。")
+
+    raw_digits = cfg.get("seq_digits", 3)
+    if isinstance(raw_digits, bool) or (isinstance(raw_digits, float) and not raw_digits.is_integer()):
+        raise ValueError("序号位数必须是大于等于 1 的整数。")
     try:
-        seq_digits = max(1, int(cfg.get("seq_digits", 3)))
-    except (TypeError, ValueError):
-        seq_digits = 3
+        seq_digits = int(str(raw_digits).strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError("序号位数必须是大于等于 1 的整数。") from exc
+    if seq_digits < 1:
+        raise ValueError("序号位数必须大于等于 1。")
 
     seq_pos_raw = str(cfg.get("seq_pos", "suffix") or "suffix").strip().lower()
     seq_is_prefix = seq_pos_raw in ("prefix", "before", "front", "名前")
@@ -98,10 +114,29 @@ def plan_rename(
     return plan
 
 
-def find_rename_conflicts(plan: list[tuple[str, str]], in_place: bool = False) -> dict[int, str]:
-    """检测重命名预览计划中的冲突项，返回 {行索引: 冲突原因}。"""
+def find_rename_conflicts(
+    plan: list[tuple[str, str]],
+    in_place: bool = False,
+    out_dir: Optional[str | os.PathLike[str]] = None,
+) -> dict[int, str]:
+    """检测重命名预览计划中的冲突项，返回 {行索引: 冲突原因}。
+
+    同时检测：空名、非法字符/保留名、列表内部重名、目标目录已有同名文件、以及路径超长。
+    """
     conflicts: dict[int, str] = {}
     seen: dict[tuple[str, str], list[int]] = {}
+    src_resolved_set: set[str] = set()
+    for src_str, _ in plan:
+        try:
+            src_resolved_set.add(str(Path(src_str).resolve()).lower())
+        except OSError:
+            src_resolved_set.add(str(Path(src_str)).lower())
+
+    out_dir_path: Optional[Path] = None
+    if not in_place and out_dir and str(out_dir).strip():
+        candidate_out = Path(out_dir).expanduser()
+        if candidate_out.exists() and candidate_out.is_dir():
+            out_dir_path = candidate_out.resolve()
 
     for idx, (src_str, new_name) in enumerate(plan):
         if not new_name or not new_name.strip():
@@ -113,6 +148,30 @@ def find_rename_conflicts(plan: list[tuple[str, str]], in_place: bool = False) -
         if has_illegal_filename_chars(new_name):
             conflicts[idx] = "新文件名包含非法字符（\\ / : * ? \" < > |）或保留名"
             continue
+
+        # 路径长度与目标目录磁盘已有文件冲突检查
+        if in_place:
+            target_path = Path(src_str).parent / new_name
+            if len(str(target_path)) > MAX_WINDOWS_PATH_LEN:
+                conflicts[idx] = f"目标完整路径超过 {MAX_WINDOWS_PATH_LEN} 字符，Windows 可能无法保存"
+                continue
+            if target_path.exists():
+                try:
+                    target_key = str(target_path.resolve()).lower()
+                except OSError:
+                    target_key = str(target_path).lower()
+                if target_key not in src_resolved_set:
+                    conflicts[idx] = "同目录已存在同名文件"
+                    continue
+        elif out_dir_path is not None:
+            target_path = out_dir_path / new_name
+            if len(str(target_path)) > MAX_WINDOWS_PATH_LEN:
+                conflicts[idx] = f"目标完整路径超过 {MAX_WINDOWS_PATH_LEN} 字符，Windows 可能无法保存"
+                continue
+            if target_path.exists():
+                conflicts[idx] = "输出目录已存在同名文件"
+                continue
+
         # Windows 路径大小写不敏感；原地改名按各自父目录分组判重，复制模式按统一输出目录判重
         scope = str(Path(src_str).parent).lower() if in_place else "__out__"
         key = (scope, new_name.lower())
@@ -176,6 +235,7 @@ def apply_rename(
     ok_count = 0
     cancelled = False
 
+    undo_file = ""
     if not in_place:
         for idx, (src_str, new_name) in enumerate(items, start=1):
             src_path = Path(src_str)
@@ -223,16 +283,45 @@ def apply_rename(
 
             emit_progress(progress_cb, idx, total, orig_name)
     else:
-        # 原地改名采用两阶段重命名：先统一移至同目录临时名，再改为最终名，
-        # 避免链式改名（如 001->002, 002->003）、互换改名（a<->b）或仅改大小写时发生冲突。
+        # 原地改名采用两阶段原子式重命名 + 撤销清单：
+        # 阶段 1 将有变动的文件统一移至同目录临时名；
+        # 阶段 2 落盘为最终文件名，若中途取消或任意文件失败则整体回滚所有已改动文件。
         staged: list[tuple[str, Path, Path, str, str]] = []
+        unchanged_items: list[tuple[str, str]] = []
+
+        def _rollback_all(
+            committed_list: list[tuple[Path, Path]],
+            remaining_staged: list[tuple[str, Path, Path, str, str]],
+        ) -> None:
+            # 先把已落盘的文件暂移到临时名，再统一恢复原名（避免链式回滚冲突）
+            rollback_temps: list[tuple[Path, Path]] = []
+            for orig_p, final_p in reversed(committed_list):
+                if final_p.exists():
+                    rb_tmp = final_p.parent / f".__tmp_rb_{uuid.uuid4().hex}{orig_p.suffix}"
+                    try:
+                        os.rename(str(final_p), str(rb_tmp))
+                        rollback_temps.append((rb_tmp, orig_p))
+                    except Exception as rb_exc:
+                        logger.error(f"回滚暂存失败：{final_p.name} -> {orig_p.name}", rb_exc)
+            for _src_s, orig_p, tmp_p, _nn, _on in remaining_staged:
+                if tmp_p.exists():
+                    rollback_temps.append((tmp_p, orig_p))
+            for tmp_p, orig_p in rollback_temps:
+                try:
+                    if tmp_p.exists() and not orig_p.exists():
+                        os.rename(str(tmp_p), str(orig_p))
+                except Exception as rb_exc:
+                    logger.error(f"回滚恢复失败：{tmp_p.name} -> {orig_p.name}", rb_exc)
+
         for idx, (src_str, new_name) in enumerate(items, start=1):
             src_path = Path(src_str)
             orig_name = src_path.name or src_str
 
             if is_cancelled(cancel_event):
                 cancelled = True
-                logger.warn(f"用户取消了重命名任务，正在收尾已暂存的 {len(staged)} 个文件。")
+                logger.warn(f"用户在阶段 1 取消了原地重命名，正在整体回滚已暂存的 {len(staged)} 个文件。")
+                _rollback_all([], staged)
+                staged.clear()
                 break
 
             emit_progress(progress_cb, idx - 1, total, orig_name)
@@ -250,9 +339,7 @@ def apply_rename(
                 continue
 
             if src_path.name == new_name:
-                output_files.append(str(src_path))
-                path_mapping[src_str] = str(src_path)
-                ok_count += 1
+                unchanged_items.append((src_str, str(src_path)))
                 logger.info(f"文件名未变化，跳过：{orig_name}")
                 continue
 
@@ -273,30 +360,61 @@ def apply_rename(
                 logger.error(f"{orig_name} -> {reason}", exc)
                 failed.append((orig_name, reason))
 
-        # 阶段 2：将已暂存的文件全部落盘为最终文件名（确保不残留临时文件）
-        for done_i, (src_str, src_path, tmp_path, new_name, orig_name) in enumerate(staged, start=1):
-            desired_path = src_path.parent / new_name
-            try:
-                final_path, renamed_conflict = resolve_unique_path(desired_path, logger=logger)
-                os.rename(str(tmp_path), final_path)
-                if renamed_conflict:
-                    conflicts.append((new_name, Path(final_path).name))
-                output_files.append(final_path)
-                path_mapping[src_str] = final_path
-                ok_count += 1
-                logger.info(f"已原地改名：{orig_name} -> {Path(final_path).name}")
-            except Exception as exc:
-                # 落盘失败时尝试回滚至原文件名
-                try:
-                    if tmp_path.exists() and not src_path.exists():
-                        os.rename(str(tmp_path), str(src_path))
-                except Exception:
-                    pass
-                reason = f"重命名失败：{exc}"
-                logger.error(f"{orig_name} -> {reason}", exc)
-                failed.append((orig_name, reason))
+        # 阶段 2：落盘为最终文件名；任意取消或异常均触发整体回滚，确保不残留临时文件
+        committed: list[tuple[Path, Path]] = []
+        committed_records: list[tuple[str, str, str, str, bool]] = []
+        rollback_triggered = False
 
-            emit_progress(progress_cb, min(total, done_i), total, orig_name)
+        if not cancelled:
+            for done_i, (src_str, src_path, tmp_path, new_name, orig_name) in enumerate(staged, start=1):
+                if is_cancelled(cancel_event):
+                    cancelled = True
+                    rollback_triggered = True
+                    logger.warn("用户在阶段 2 取消了原地重命名，正在整体回滚所有已修改文件。")
+                    _rollback_all(committed, staged[done_i - 1 :])
+                    break
+
+                desired_path = src_path.parent / new_name
+                try:
+                    final_path, renamed_conflict = resolve_unique_path(desired_path, logger=logger)
+                    os.rename(str(tmp_path), final_path)
+                    committed.append((src_path, Path(final_path)))
+                    committed_records.append((src_str, final_path, orig_name, new_name, renamed_conflict))
+                except Exception as exc:
+                    reason = f"重命名失败（已整体回滚）：{exc}"
+                    logger.error(f"{orig_name} -> {reason}", exc)
+                    failed.append((orig_name, reason))
+                    rollback_triggered = True
+                    _rollback_all(committed, staged[done_i - 1 :])
+                    break
+
+                emit_progress(progress_cb, min(total, done_i), total, orig_name)
+
+        if not rollback_triggered and not cancelled:
+            for src_s, final_s in unchanged_items:
+                output_files.append(final_s)
+                path_mapping[src_s] = final_s
+                ok_count += 1
+            undo_entries: list[dict[str, str]] = []
+            for src_s, final_s, orig_n, new_n, renamed_c in committed_records:
+                if renamed_c:
+                    conflicts.append((new_n, Path(final_s).name))
+                output_files.append(final_s)
+                path_mapping[src_s] = final_s
+                undo_entries.append({"old": src_s, "new": final_s})
+                ok_count += 1
+                logger.info(f"已原地改名：{orig_n} -> {Path(final_s).name}")
+
+            if undo_entries:
+                undo_path = Path(resolved_out_dir) / f"rename_undo_{make_timestamp()}.json"
+                undo_path_str, _ = resolve_unique_path(undo_path, logger=logger)
+                try:
+                    with open(undo_path_str, "w", encoding="utf-8") as uf:
+                        json.dump(undo_entries, uf, ensure_ascii=False, indent=2)
+                    undo_file = undo_path_str
+                    logger.info(f"已生成原地改名撤销清单：{undo_path_str}")
+                except OSError as exc:
+                    logger.warn(f"写入撤销清单失败：{exc}")
 
     log_file = logger.finish(ok_count, failed, cancelled=cancelled)
     return make_result(
@@ -306,6 +424,7 @@ def apply_rename(
         output_files=output_files,
         conflicts=conflicts,
         path_mapping=path_mapping,
+        undo_file=undo_file,
         cancelled=cancelled,
         log_file=log_file,
     )
@@ -338,12 +457,17 @@ def _parse_resize_rule(rule: Any, keep_png_alpha_default: bool) -> tuple[str, Op
     if rule is None:
         return "compress_only", None, keep_png_alpha_default
     if isinstance(rule, str):
-        return rule.strip().lower(), None, keep_png_alpha_default
+        mode = rule.strip().lower()
+        if mode != "compress_only":
+            raise ValueError(f"无效的尺寸规则「{rule}」：缩放模式必须传入包含像素上限的字典参数。")
+        return mode, None, keep_png_alpha_default
     if isinstance(rule, dict):
         mode = str(rule.get("mode", "compress_only") or "compress_only").strip().lower()
         size_val = rule.get("size", rule.get("max_size", rule.get("width")))
         limit_px: Optional[int] = None
         if mode in ("max_edge", "max_width"):
+            if isinstance(size_val, bool):
+                raise ValueError("像素上限必须是正整数（例如 1600）。")
             try:
                 limit_px = int(size_val)
             except (TypeError, ValueError) as exc:
@@ -432,7 +556,21 @@ def resize_images(
 
         try:
             src_size = src_path.stat().st_size
+            if src_size > MAX_IMAGE_FILE_BYTES:
+                reason = f"图片体积过大（超过 {MAX_IMAGE_FILE_BYTES // (1024 * 1024)} MB 上限），已跳过"
+                logger.warn(f"跳过 {fname}：{reason}")
+                failed.append((fname, reason))
+                emit_progress(progress_cb, idx, total, fname)
+                continue
+
             with Image.open(src_path) as raw_img:
+                raw_w, raw_h = raw_img.size
+                if raw_w * raw_h > MAX_IMAGE_PIXELS:
+                    reason = "图片像素总数过大（超过安全上限），已跳过"
+                    logger.warn(f"跳过 {fname}：{reason}")
+                    failed.append((fname, reason))
+                    emit_progress(progress_cb, idx, total, fname)
+                    continue
                 # 强制解码以捕获截断或损坏图片
                 raw_img.load()
                 img = ImageOps.exif_transpose(raw_img)
@@ -472,6 +610,10 @@ def resize_images(
                 f"已处理 {fname} -> {Path(target_path).name} "
                 f"({format_bytes(src_size)} -> {format_bytes(dst_size)})"
             )
+        except Image.DecompressionBombError as exc:
+            reason = "图片像素总数过大（疑似解压炸弹或超大图），已跳过"
+            logger.error(f"跳过 {fname}：{reason}", exc)
+            failed.append((fname, reason))
         except Exception as exc:
             reason = "图片已损坏或无法读取，已跳过"
             logger.error(f"跳过 {fname}：{reason}", exc)

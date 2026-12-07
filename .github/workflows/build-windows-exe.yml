@@ -55,7 +55,8 @@ jobs:
           Write-Host "Built $exePath ($sizeMB MB)"
           Write-Host "SHA256: $hash"
           if ($sizeMB -gt 60) {
-            Write-Warning "EXE size ($sizeMB MB) exceeds the 60 MB target."
+            Write-Error "EXE size ($sizeMB MB) exceeds the 60 MB limit."
+            exit 1
           }
           "### Build Artifact Checksum" >> $env:GITHUB_STEP_SUMMARY
           "- **File**: ``OfficeBatchToolkit.exe`` ($sizeMB MB)" >> $env:GITHUB_STEP_SUMMARY

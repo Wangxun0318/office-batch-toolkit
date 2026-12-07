@@ -52,6 +52,22 @@ def inspect_pdf(src: str | os.PathLike[str]) -> tuple[Optional[int], Optional[st
         return None, ENCRYPTED_OR_BROKEN_MSG
 
 
+def _copy_safe_metadata(reader: PdfReader, writer: PdfWriter) -> None:
+    """将源 PDF 的标准文本元数据安全复制到目标 PdfWriter。"""
+    try:
+        meta = reader.metadata
+        if not meta:
+            return
+        clean: dict[str, str] = {}
+        for k, v in meta.items():
+            if isinstance(k, str) and k.startswith("/") and isinstance(v, str):
+                clean[k] = v
+        if clean:
+            writer.add_metadata(clean)
+    except Exception:
+        pass
+
+
 def parse_page_ranges(spec: str, total_pages: int) -> list[tuple[int, int]]:
     """解析类似 '1-3,5,8-10' 的页码范围，返回 1-based (start, end) 列表。"""
     if not spec or not str(spec).strip():
@@ -74,6 +90,7 @@ def parse_page_ranges(spec: str, total_pages: int) -> list[tuple[int, int]]:
         raise ValueError("请输入有效的页码范围，例如：1-3,5,8-10")
 
     segments: list[tuple[int, int]] = []
+    seen_pages: set[int] = set()
     for token in tokens:
         if "-" in token:
             m = re.fullmatch(r"(\d+)\s*-\s*(\d+)", token)
@@ -91,6 +108,10 @@ def parse_page_ranges(spec: str, total_pages: int) -> list[tuple[int, int]]:
             raise ValueError(
                 f"页码「{token}」超出总页数范围，当前 PDF 共 {total_pages} 页，请填写 1 至 {total_pages} 之间的页码"
             )
+        for p in range(start, end + 1):
+            if p in seen_pages:
+                raise ValueError(f"页码范围存在重叠（第 {p} 页重复出现），请调整后重试：「{spec}」")
+            seen_pages.add(p)
         segments.append((start, end))
 
     return segments
@@ -165,6 +186,7 @@ def merge_pdfs(
                 emit_progress(progress_cb, idx, total, fname)
                 continue
 
+            page_offset = total_pages
             aborted_mid_file = False
             for page in pages:
                 if is_cancelled(cancel_event):
@@ -176,6 +198,13 @@ def merge_pdfs(
             if aborted_mid_file:
                 break
 
+            if ok_count == 0:
+                _copy_safe_metadata(reader, writer)
+            try:
+                writer.add_outline_item(src_path.stem or fname, page_offset)
+            except Exception:
+                pass
+
             ok_count += 1
             total_pages += len(pages)
             logger.info(f"已合入 {fname}：{len(pages)} 页")
@@ -185,7 +214,7 @@ def merge_pdfs(
 
         emit_progress(progress_cb, idx, total, fname)
 
-    if ok_count == 0:
+    if cancelled or ok_count == 0:
         writer.close()
         log_file = logger.finish(0, failed, cancelled=cancelled)
         return make_result(0, failed, resolved_out_dir, total_pages=0, cancelled=cancelled, log_file=log_file)
@@ -325,6 +354,7 @@ def split_pdf(
             try:
                 for page_num in range(start, end + 1):
                     writer.add_page(reader.pages[page_num - 1])
+                _copy_safe_metadata(reader, writer)
                 with open(target_path, "wb") as f:
                     writer.write(f)
                 ok_count += 1

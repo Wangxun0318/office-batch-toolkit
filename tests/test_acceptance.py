@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import shutil
 import tempfile
 import threading
@@ -447,6 +448,133 @@ class AcceptanceTestSuite(unittest.TestCase):
         self.assertTrue(log_file.exists())
         text = log_file.read_text(encoding="utf-8")
         self.assertIn("步骤 1 完成", text)
+
+    # 回归测试：重命名预览检测目标目录已有文件 + 拒绝负/小数序号 + 原地改名撤销清单与取消回滚
+    def test_rename_preview_disk_conflict_undo_and_rollback(self) -> None:
+        src_dir = self.tmp_root / "rn_disk"
+        out_dir = self.tmp_root / "rn_out"
+        src_dir.mkdir()
+        out_dir.mkdir()
+
+        f1 = src_dir / "a.txt"
+        f2 = src_dir / "b.txt"
+        f1.write_text("1", encoding="utf-8")
+        f2.write_text("2", encoding="utf-8")
+
+        # 负序号与小数序号应报错
+        with self.assertRaises(ValueError):
+            plan_rename([f1], {"use_seq": True, "seq_start": -1})
+        with self.assertRaises(ValueError):
+            plan_rename([f1], {"use_seq": True, "seq_start": 1.5})
+
+        # 复制模式：输出目录已存在同名文件应在预览标红
+        (out_dir / "a.txt").write_text("existing", encoding="utf-8")
+        conflicts = find_rename_conflicts([(str(f1), "a.txt")], in_place=False, out_dir=out_dir)
+        self.assertIn(0, conflicts)
+        self.assertIn("输出目录已存在同名文件", conflicts[0])
+
+        # 原地模式：成功时应生成撤销清单 JSON
+        plan_ok = [(str(f1), "a_new.txt"), (str(f2), "b_new.txt")]
+        res_ok = apply_rename(plan_ok, None, in_place=True)
+        self.assertEqual(res_ok["ok"], 2)
+        self.assertTrue(res_ok["undo_file"] and Path(res_ok["undo_file"]).exists())
+        undo_data = json.loads(Path(res_ok["undo_file"]).read_text(encoding="utf-8"))
+        self.assertEqual(len(undo_data), 2)
+
+        # 原地模式：中途取消应整体回滚且不残留 .__tmp_rename_*
+        cancel_ev = threading.Event()
+        cancel_ev.set()
+        res_cancel = apply_rename(
+            [(str(src_dir / "a_new.txt"), "x.txt"), (str(src_dir / "b_new.txt"), "y.txt")],
+            None,
+            in_place=True,
+            cancel_event=cancel_ev,
+        )
+        self.assertTrue(res_cancel["cancelled"])
+        self.assertEqual(res_cancel["ok"], 0)
+        self.assertTrue((src_dir / "a_new.txt").exists())
+        self.assertTrue((src_dir / "b_new.txt").exists())
+        self.assertEqual(list(src_dir.glob(".__tmp_*")), [])
+
+    # 回归测试：Excel 拆分分组上限、合并按列名自动对齐列顺序、分号分隔 CSV
+    def test_excel_split_limit_merge_reorder_and_semicolon_csv(self) -> None:
+        # 1. 拆分分组上限拦截
+        src = self.tmp_root / "many_groups.xlsx"
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["ID", "值"])
+        for i in range(1, 6):
+            ws.append([f"K{i}", i])
+        wb.save(src)
+        wb.close()
+        res_limit = split_excel(src, None, "ID", self.tmp_root / "out_limit", None, max_groups=3)
+        self.assertEqual(res_limit["ok"], 0)
+        self.assertIn("上限", res_limit["failed"][0][1])
+
+        # 2. 多表合并列顺序不同自动按列名对齐
+        t1 = self.tmp_root / "order1.xlsx"
+        t2 = self.tmp_root / "order2.xlsx"
+        wb1 = openpyxl.Workbook()
+        wb1.active.append(["工号", "姓名", "金额"])
+        wb1.active.append(["01", "张三", 100])
+        wb1.save(t1)
+        wb1.close()
+
+        wb2 = openpyxl.Workbook()
+        wb2.active.append(["金额", "工号", "姓名"])  # 列顺序不同但列名集合一致
+        wb2.active.append([200, "02", "李四"])
+        wb2.save(t2)
+        wb2.close()
+
+        res_m = merge_excels([t1, t2], self.tmp_root / "out_reorder", False, None)
+        self.assertEqual(res_m["ok"], 2)
+        self.assertEqual(res_m["failed"], [])
+        wb_res = openpyxl.load_workbook(res_m["output_file"], read_only=True)
+        rows = list(wb_res.active.iter_rows(values_only=True))
+        wb_res.close()
+        self.assertEqual(list(rows[0]), ["工号", "姓名", "金额"])
+        self.assertEqual(list(rows[2]), ["02", "李四", 200])
+
+        # 3. 分号分隔 CSV 自动识别
+        semi_csv = self.tmp_root / "semi.csv"
+        semi_csv.write_text("姓名;城市\n王五;深圳\n赵六;广州\n", encoding="utf-8")
+        res_semi = split_excel(semi_csv, None, "城市", self.tmp_root / "out_semi", None)
+        self.assertEqual(res_semi["ok"], 2)
+
+    # 回归测试：PDF 重叠页码拦截、书签保留、合并取消不落盘、图片非法字符串规则报错
+    def test_pdf_overlap_bookmarks_cancel_and_image_invalid_rule(self) -> None:
+        p1 = self.tmp_root / "doc1.pdf"
+        p2 = self.tmp_root / "doc2.pdf"
+        _create_blank_pdf(p1, 5)
+        _create_blank_pdf(p2, 2)
+
+        # 重叠页码应拦截
+        res_ov = split_pdf(p1, "range", "1-3,2-4", self.tmp_root / "out_ov", None)
+        self.assertEqual(res_ov["ok"], 0)
+        self.assertIn("重叠", res_ov["failed"][0][1])
+
+        # 正常合并生成顶层书签
+        out_bm = self.tmp_root / "out_bm"
+        res_bm = merge_pdfs([p1, p2], out_bm, None)
+        self.assertEqual(res_bm["ok"], 2)
+        reader = PdfReader(res_bm["output_file"])
+        self.assertEqual(len(reader.outline), 2)
+
+        # 合并取消不应落盘部分 PDF
+        out_c = self.tmp_root / "out_pdf_cancel"
+        ev = threading.Event()
+        ev.set()
+        res_c = merge_pdfs([p1, p2], out_c, None, cancel_event=ev)
+        self.assertTrue(res_c["cancelled"])
+        self.assertEqual(res_c["ok"], 0)
+        self.assertEqual(list(out_c.glob("*.pdf")), [])
+
+        # 图片非法字符串规则应报错，不静默降级
+        img_p = self.tmp_root / "sample.jpg"
+        _create_test_image(img_p, (400, 300))
+        res_img = resize_images([img_p], "max_edge", 85, self.tmp_root / "out_bad_rule", None)
+        self.assertEqual(res_img["ok"], 0)
+        self.assertEqual(len(res_img["failed"]), 1)
 
 
 if __name__ == "__main__":

@@ -36,11 +36,13 @@ from office_batch_toolkit.excel_tools import (
     split_excel,
 )
 from office_batch_toolkit.file_tools import (
+    MAX_BATCH_IMAGES,
     SUPPORTED_IMAGE_EXTS,
     apply_rename,
     find_rename_conflicts,
     find_rename_warnings,
     plan_rename,
+    recover_crashed_renames,
     resize_images,
     undo_rename,
 )
@@ -1254,6 +1256,24 @@ class OfficeBatchApp:
         self.rename_count_var.set(f"已选 {len(self.rename_files)} 个文件（请先点「预览重命名」）")
 
     def _rename_add_paths(self, paths: list[str]) -> None:
+        # 若目录中存在上次异常崩溃残留的恢复日志，先提示一键恢复临时文件
+        checked_dirs: set[Path] = set()
+        for raw in paths:
+            p = Path(raw)
+            d = p if p.is_dir() else p.parent
+            if d.exists() and d not in checked_dirs:
+                checked_dirs.add(d)
+                if list(d.glob(".__rename_journal_*.json")):
+                    if messagebox.askyesno(
+                        "检测到上次改名中断残留",
+                        f"在目录「{d}」中检测到上次原地改名异常中断残留的恢复日志。\n\n是否先自动恢复残留的临时文件？",
+                    ):
+                        rec = recover_crashed_renames(d)
+                        messagebox.showinfo(
+                            "恢复完成",
+                            f"已恢复 {rec['ok']} 个临时文件，失败 {len(rec['failed'])} 个。",
+                        )
+
         files = _collect_files_from_paths(paths, allowed_exts=None)
         if not files:
             messagebox.showinfo("提示", "未找到可添加的文件。")
@@ -1525,7 +1545,10 @@ class OfficeBatchApp:
             except OSError:
                 sz_txt = "未知"
             self.image_tree.insert("", "end", values=(path_obj.name, sz_txt, str(path_obj.parent)))
-        self.image_count_var.set(f"已选 {len(self.image_files)} 张图片（原总大小 {format_bytes(total_bytes)}）")
+        count_txt = f"已选 {len(self.image_files)}/{MAX_BATCH_IMAGES} 张图片（原总大小 {format_bytes(total_bytes)}）"
+        if len(self.image_files) > MAX_BATCH_IMAGES:
+            count_txt += "【已超上限，请减少图片后处理】"
+        self.image_count_var.set(count_txt)
 
     def _image_add_paths(self, paths: list[str]) -> None:
         files, skipped = _collect_files_with_skipped(paths, allowed_exts=SUPPORTED_IMAGE_EXTS)
@@ -1571,6 +1594,12 @@ class OfficeBatchApp:
     def _start_image_task(self) -> None:
         if not self.image_files:
             messagebox.showwarning("提示", "请先添加至少 1 张图片。")
+            return
+        if len(self.image_files) > MAX_BATCH_IMAGES:
+            messagebox.showwarning(
+                "图片数量超限",
+                f"当前已选 {len(self.image_files)} 张图片，超过单次处理上限 {MAX_BATCH_IMAGES} 张。\n请移除部分图片或分批处理。",
+            )
             return
         rule_mode = self.img_rule_mode_var.get()
         size_px = None

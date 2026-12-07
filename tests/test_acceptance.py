@@ -27,6 +27,7 @@ from office_batch_toolkit.file_tools import (
     find_rename_conflicts,
     find_rename_warnings,
     plan_rename,
+    recover_crashed_renames,
     resize_images,
     undo_rename,
 )
@@ -611,15 +612,35 @@ class AcceptanceTestSuite(unittest.TestCase):
         self.assertEqual(src.read_text(encoding="utf-8"), "source")
         self.assertEqual(existing.read_text(encoding="utf-8"), "keep")
 
-        # 2. 正常原地改名后执行 undo_rename，不应再次生成第二个 rename_undo_*.json
+        # 2. 正常原地改名后执行 undo_rename，不应再次生成第二个 rename_undo_*.json，且原清单自动标记为 .used.json 失效
         res_ok = apply_rename([(str(src), "renamed.txt")], None, in_place=True)
         self.assertEqual(res_ok["ok"], 1)
-        res_undo = undo_rename(res_ok["undo_file"])
+        undo_path = Path(res_ok["undo_file"])
+        res_undo = undo_rename(undo_path)
         self.assertEqual(res_undo["ok"], 1)
         self.assertEqual(res_undo["undo_file"], "")
-        self.assertEqual(len(list(d.glob("rename_undo_*.json"))), 1)
+        self.assertFalse(undo_path.exists())
+        used_files = list(d.glob("rename_undo_*.used.json"))
+        self.assertEqual(len(used_files), 1)
+        res_reuse = undo_rename(used_files[0])
+        self.assertEqual(res_reuse["ok"], 0)
+        self.assertIn("已使用过", res_reuse["failed"][0][1])
 
-        # 3. 图片批量超过 MAX_BATCH_IMAGES 张数上限应直接拦截
+        # 3. 模拟崩溃残留 .__rename_journal_*.json 与 .__tmp_rename_*，recover_crashed_renames 应自动恢复并清理日志
+        tmp_f = d / ".__tmp_rename_deadbeef.txt"
+        orig_f = d / "recovered_orig.txt"
+        tmp_f.write_text("saved_data", encoding="utf-8")
+        journal_f = d / ".__rename_journal_20261207_000000.json"
+        journal_f.write_text(json.dumps([{"orig": str(orig_f), "tmp": str(tmp_f)}]), encoding="utf-8")
+        rec = recover_crashed_renames(d)
+        self.assertEqual(rec["ok"], 1)
+        self.assertEqual(rec["failed"], [])
+        self.assertTrue(orig_f.exists())
+        self.assertEqual(orig_f.read_text(encoding="utf-8"), "saved_data")
+        self.assertFalse(tmp_f.exists())
+        self.assertFalse(journal_f.exists())
+
+        # 4. 图片批量超过 MAX_BATCH_IMAGES 张数上限应直接拦截
         fake_imgs = [d / f"img_{i}.jpg" for i in range(MAX_BATCH_IMAGES + 1)]
         res_cap = resize_images(fake_imgs, "compress_only", 85, self.tmp_root / "out_cap", None)
         self.assertEqual(res_cap["ok"], 0)

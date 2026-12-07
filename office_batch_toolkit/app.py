@@ -85,6 +85,7 @@ class _WindowsDropHook:
         self._on_drop = on_drop
         self._orig_wndproc = None
         self._new_wndproc = None
+        self._set_wnd_proc = None
         self._hwnd = 0
 
     def install(self) -> None:
@@ -99,8 +100,6 @@ class _WindowsDropHook:
 
             shell32 = ctypes.windll.shell32
             user32 = ctypes.windll.user32
-
-            shell32.DragAcceptFiles(hwnd, True)
 
             is_64 = ctypes.sizeof(ctypes.c_void_p) == 8
             LRESULT = ctypes.c_longlong if is_64 else ctypes.c_long
@@ -136,8 +135,12 @@ class _WindowsDropHook:
 
             orig_proc = get_wnd_proc(hwnd, GWLP_WNDPROC)
             if not orig_proc:
+                self._hwnd = 0
                 return
             self._orig_wndproc = orig_proc
+            self._set_wnd_proc = set_wnd_proc
+
+            shell32.DragAcceptFiles(hwnd, True)
 
             def _wndproc(h: int, msg: int, wparam: int, lparam: int) -> int:
                 if msg == WM_DROPFILES:
@@ -160,11 +163,33 @@ class _WindowsDropHook:
             set_wnd_proc(hwnd, GWLP_WNDPROC, ctypes.cast(self._new_wndproc, ctypes.c_void_p))
         except Exception:
             # 拖拽增强失败时静默降级，不影响主功能
-            pass
+            self.uninstall()
+
+    def uninstall(self) -> None:
+        """恢复原始窗口过程并撤销拖拽注册，避免窗口销毁时泄漏或崩溃。"""
+        if sys.platform != "win32":
+            return
+        hwnd = self._hwnd
+        orig_proc = self._orig_wndproc
+        set_wnd_proc = self._set_wnd_proc
+        self._hwnd = 0
+        self._orig_wndproc = None
+        self._set_wnd_proc = None
+        if hwnd:
+            try:
+                if orig_proc and set_wnd_proc is not None:
+                    set_wnd_proc(hwnd, GWLP_WNDPROC, ctypes.c_void_p(orig_proc))
+            except Exception:
+                pass
+            try:
+                ctypes.windll.shell32.DragAcceptFiles(hwnd, False)
+            except Exception:
+                pass
+        self._new_wndproc = None
 
 
 def _collect_files_from_paths(paths: list[str], allowed_exts: Optional[set[str]] = None) -> list[str]:
-    """展开传入的文件与文件夹路径，返回去重保序的文件路径列表。"""
+    """递归展开传入的文件与文件夹路径，返回去重保序的文件路径列表。"""
     collected: list[str] = []
     seen: set[str] = set()
     for raw in paths:
@@ -172,7 +197,7 @@ def _collect_files_from_paths(paths: list[str], allowed_exts: Optional[set[str]]
         if not p.exists():
             continue
         if p.is_dir():
-            for child in sorted(p.iterdir()):
+            for child in sorted(p.rglob("*"), key=lambda x: str(x).lower()):
                 if not child.is_file():
                     continue
                 if allowed_exts is not None and child.suffix.lower() not in allowed_exts:
@@ -211,6 +236,9 @@ class OfficeBatchApp:
         self._active_task_kind = ""
         self._active_rename_in_place = False
         self._close_after_task = False
+        self._is_closing = False
+        self._excel_meta_seq = 0
+        self._pdf_inspect_seq = 0
 
         # 状态数据
         self.excel_files: list[str] = []
@@ -547,8 +575,14 @@ class OfficeBatchApp:
             messagebox.showinfo("提示", "未找到可处理的 .xlsx / .xls / .csv 文件（不支持 .xlsm）。")
             return
         if self.excel_mode_var.get() == "split":
-            # 按列拆分聚焦单个源文件
+            # 按列拆分聚焦单个源文件，若传入多个文件明确告知用户
             self.excel_files = [files[0]]
+            if len(files) > 1:
+                messagebox.showinfo(
+                    "单文件拆分提示",
+                    f"按列拆分一次仅处理单个表格文件，已选用：{Path(files[0]).name}\n"
+                    f"（其余 {len(files) - 1} 个文件已忽略；如需批量汇总请切换为「多表合并」模式）。",
+                )
         else:
             existing = {p.lower() for p in self.excel_files}
             for f in files:
@@ -607,21 +641,36 @@ class OfficeBatchApp:
 
     def _excel_reload_sheets(self) -> None:
         src = self._excel_active_split_file()
+        self._excel_meta_seq += 1
+        seq = self._excel_meta_seq
         if not src:
             self.excel_sheet_cb["values"] = []
             self.excel_sheet_var.set("")
             self.excel_key_col_cb["values"] = []
             self.excel_key_col_var.set("")
             return
+
+        preferred_sheet = self.excel_sheet_var.get().strip() or None
         try:
-            sheets = get_excel_sheets(src)
-            self.excel_sheet_cb["values"] = sheets
-            if sheets:
-                if self.excel_sheet_var.get() not in sheets:
-                    self.excel_sheet_var.set(sheets[0])
-            self._excel_reload_columns()
-        except Exception as exc:
-            messagebox.showwarning("读取表格失败", str(exc))
+            header_row = int(self.excel_header_row_var.get())
+            if header_row < 1:
+                header_row = 1
+        except (TypeError, ValueError, tk.TclError):
+            header_row = 1
+
+        if hasattr(self, "excel_bar") and not self._is_running:
+            self.excel_bar["status_var"].set(f"正在后台读取工作表与列名：{Path(src).name}...")
+
+        def _load_meta() -> None:
+            try:
+                sheets = get_excel_sheets(src)
+                chosen = preferred_sheet if (preferred_sheet in sheets) else (sheets[0] if sheets else None)
+                cols = get_excel_columns(src, sheet=chosen, header_row=header_row) if chosen else []
+                self._msg_queue.put(("excel_meta", (seq, src, sheets, chosen or "", cols, None)))
+            except Exception as exc:
+                self._msg_queue.put(("excel_meta", (seq, src, [], "", [], str(exc))))
+
+        threading.Thread(target=_load_meta, daemon=True).start()
 
     def _excel_reload_columns(self) -> None:
         src = self._excel_active_split_file()
@@ -629,19 +678,26 @@ class OfficeBatchApp:
             return
         try:
             header_row = int(self.excel_header_row_var.get())
+            if header_row < 1:
+                raise ValueError
         except (TypeError, ValueError, tk.TclError):
             messagebox.showwarning("提示", "表头行号请填写大于等于 1 的整数。")
             return
-        try:
-            cols = get_excel_columns(src, sheet=self.excel_sheet_var.get() or None, header_row=header_row)
-            self.excel_key_col_cb["values"] = cols
-            if cols:
-                if self.excel_key_col_var.get() not in cols:
-                    self.excel_key_col_var.set(cols[0])
-            else:
-                self.excel_key_col_var.set("")
-        except Exception as exc:
-            messagebox.showwarning("读取列名失败", str(exc))
+
+        self._excel_meta_seq += 1
+        seq = self._excel_meta_seq
+        sheet = self.excel_sheet_var.get().strip() or None
+        if hasattr(self, "excel_bar") and not self._is_running:
+            self.excel_bar["status_var"].set(f"正在后台读取第 {header_row} 行列名...")
+
+        def _load_cols() -> None:
+            try:
+                cols = get_excel_columns(src, sheet=sheet, header_row=header_row)
+                self._msg_queue.put(("excel_cols", (seq, src, cols, None)))
+            except Exception as exc:
+                self._msg_queue.put(("excel_cols", (seq, src, [], str(exc))))
+
+        threading.Thread(target=_load_cols, daemon=True).start()
 
     def _start_excel_task(self) -> None:
         mode = self.excel_mode_var.get()
@@ -818,30 +874,61 @@ class OfficeBatchApp:
             self._pdf_update_split_info()
 
     def _pdf_refresh_tree(self, select_idx: Optional[int] = None) -> None:
+        if select_idx is None:
+            sel = self.pdf_tree.selection()
+            if sel:
+                select_idx = self.pdf_tree.index(sel[0])
+
         self.pdf_tree.delete(*self.pdf_tree.get_children())
         valid_pages = 0
+        pending_paths: list[str] = []
         for p in self.pdf_files:
             if p not in self.pdf_page_cache:
-                self.pdf_page_cache[p] = inspect_pdf(p)
-            pages, err = self.pdf_page_cache[p]
-            if pages is not None:
-                page_txt = f"{pages} 页"
-                valid_pages += pages
+                page_txt = "读取中..."
+                pending_paths.append(p)
             else:
-                page_txt = err or "无法读取"
+                pages, err = self.pdf_page_cache[p]
+                if pages is not None:
+                    page_txt = f"{pages} 页"
+                    valid_pages += pages
+                else:
+                    page_txt = err or "无法读取"
             path_obj = Path(p)
             self.pdf_tree.insert("", "end", values=(path_obj.name, page_txt, str(path_obj.parent)))
 
-        self.pdf_count_var.set(f"已选 {len(self.pdf_files)} 个 PDF（可识别共 {valid_pages} 页）")
-        self.pdf_merge_summary_var.set(
-            f"当前列表共 {len(self.pdf_files)} 个 PDF，预计可合并总页数：{valid_pages} 页。"
-        )
+        if pending_paths:
+            self.pdf_count_var.set(
+                f"已选 {len(self.pdf_files)} 个 PDF（正在后台读取 {len(pending_paths)} 个文件页数...）"
+            )
+            self.pdf_merge_summary_var.set(
+                f"当前列表共 {len(self.pdf_files)} 个 PDF，正在后台统计总页数（已识别 {valid_pages} 页）..."
+            )
+            self._pdf_inspect_async(pending_paths)
+        else:
+            self.pdf_count_var.set(f"已选 {len(self.pdf_files)} 个 PDF（可识别共 {valid_pages} 页）")
+            self.pdf_merge_summary_var.set(
+                f"当前列表共 {len(self.pdf_files)} 个 PDF，预计可合并总页数：{valid_pages} 页。"
+            )
+
         if select_idx is not None and 0 <= select_idx < len(self.pdf_files):
             children = self.pdf_tree.get_children()
             if select_idx < len(children):
                 self.pdf_tree.selection_set(children[select_idx])
                 self.pdf_tree.see(children[select_idx])
         self._pdf_update_split_info()
+
+    def _pdf_inspect_async(self, paths: list[str]) -> None:
+        self._pdf_inspect_seq += 1
+        seq = self._pdf_inspect_seq
+        snapshot = list(paths)
+
+        def _worker() -> None:
+            results: dict[str, tuple[Optional[int], Optional[str]]] = {}
+            for p in snapshot:
+                results[p] = inspect_pdf(p)
+            self._msg_queue.put(("pdf_inspected", (seq, results)))
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _pdf_active_split_file(self) -> Optional[str]:
         if not self.pdf_files:
@@ -858,6 +945,9 @@ class OfficeBatchApp:
         if not src:
             self.pdf_split_info_var.set("待拆分文件：未选择（请先添加一个 PDF 文件）")
             return
+        if src not in self.pdf_page_cache:
+            self.pdf_split_info_var.set(f"当前待拆分：{Path(src).name}（正在后台读取页数...）")
+            return
         pages, err = self.pdf_page_cache.get(src, (None, None))
         name = Path(src).name
         if pages is not None:
@@ -872,6 +962,12 @@ class OfficeBatchApp:
             return
         if self.pdf_mode_var.get() == "split":
             self.pdf_files = [files[0]]
+            if len(files) > 1:
+                messagebox.showinfo(
+                    "单文件拆分提示",
+                    f"PDF 拆分一次仅处理单个文件，已选用：{Path(files[0]).name}\n"
+                    f"（其余 {len(files) - 1} 个文件已忽略；如需批量合并请切换为「PDF 合并」模式）。",
+                )
         else:
             existing = {p.lower() for p in self.pdf_files}
             for f in files:
@@ -1516,9 +1612,14 @@ class OfficeBatchApp:
         self._worker_thread = threading.Thread(target=_worker, daemon=True)
         self._worker_thread.start()
 
+    def _shutdown_window(self) -> None:
+        self._is_closing = True
+        self._drop_hook.uninstall()
+        self.root.destroy()
+
     def _on_close_window(self) -> None:
         if not self._is_running:
-            self.root.destroy()
+            self._shutdown_window()
             return
         confirmed = messagebox.askyesno(
             "任务正在运行",
@@ -1533,14 +1634,67 @@ class OfficeBatchApp:
         if self._cancel_event is not None and self._is_running:
             self._cancel_event.set()
             if hasattr(self, "_active_bar"):
-                self._active_bar["status_var"].set("正在取消任务，请稍候（已完成的结果会保留）...")
+                self._active_bar["status_var"].set(
+                    "正在取消任务，当前文件读写完成后立即停止（已完成的结果会保留）..."
+                )
                 self._active_bar["cancel_btn"].configure(state="disabled")
 
     def _poll_queue(self) -> None:
+        if self._is_closing:
+            return
         try:
             while True:
                 kind, payload = self._msg_queue.get_nowait()
-                if kind == "progress":
+                if kind == "excel_meta":
+                    seq, src, sheets, chosen, cols, err = payload
+                    if seq != self._excel_meta_seq or src != self._excel_active_split_file():
+                        continue
+                    if err:
+                        self.excel_sheet_cb["values"] = []
+                        self.excel_sheet_var.set("")
+                        self.excel_key_col_cb["values"] = []
+                        self.excel_key_col_var.set("")
+                        if not self._is_running:
+                            self.excel_bar["status_var"].set("读取表格失败")
+                        messagebox.showwarning("读取表格失败", err)
+                    else:
+                        self.excel_sheet_cb["values"] = sheets
+                        self.excel_sheet_var.set(chosen)
+                        self.excel_key_col_cb["values"] = cols
+                        if cols:
+                            if self.excel_key_col_var.get() not in cols:
+                                self.excel_key_col_var.set(cols[0])
+                        else:
+                            self.excel_key_col_var.set("")
+                        if not self._is_running:
+                            self.excel_bar["status_var"].set(
+                                f"就绪：已加载 {len(sheets)} 个工作表、{len(cols)} 个列名"
+                            )
+                elif kind == "excel_cols":
+                    seq, src, cols, err = payload
+                    if seq != self._excel_meta_seq or src != self._excel_active_split_file():
+                        continue
+                    if err:
+                        self.excel_key_col_cb["values"] = []
+                        self.excel_key_col_var.set("")
+                        if not self._is_running:
+                            self.excel_bar["status_var"].set("读取列名失败")
+                        messagebox.showwarning("读取列名失败", err)
+                    else:
+                        self.excel_key_col_cb["values"] = cols
+                        if cols:
+                            if self.excel_key_col_var.get() not in cols:
+                                self.excel_key_col_var.set(cols[0])
+                        else:
+                            self.excel_key_col_var.set("")
+                        if not self._is_running:
+                            self.excel_bar["status_var"].set(f"就绪：已读取 {len(cols)} 个列名")
+                elif kind == "pdf_inspected":
+                    seq, results = payload
+                    self.pdf_page_cache.update(results)
+                    if seq == self._pdf_inspect_seq:
+                        self._pdf_refresh_tree()
+                elif kind == "progress":
                     current, total, filename = payload
                     pct = (current / total * 100.0) if total > 0 else 0.0
                     self._active_bar["pbar"].configure(value=pct)
@@ -1562,20 +1716,21 @@ class OfficeBatchApp:
                             self.rename_files = [mapping.get(p, p) for p in self.rename_files]
                         self._rename_refresh_tree_raw()
                     if self._close_after_task:
-                        self.root.destroy()
+                        self._shutdown_window()
                         return
                     self._show_result_dialog(payload)
                 elif kind == "error":
                     self._set_running_state(False)
                     self._active_bar["status_var"].set("处理失败，请检查输入文件与输出目录权限")
                     if self._close_after_task:
-                        self.root.destroy()
+                        self._shutdown_window()
                         return
                     messagebox.showerror("处理失败", f"未能完成处理：\n{payload}")
         except queue.Empty:
             pass
         finally:
-            self.root.after(60, self._poll_queue)
+            if not self._is_closing:
+                self.root.after(60, self._poll_queue)
 
     def _show_result_dialog(self, result: dict[str, Any]) -> None:
         """处理完成后弹窗：清晰汇报成功数、失败数、输出位置，并提供一键打开输出文件夹。"""

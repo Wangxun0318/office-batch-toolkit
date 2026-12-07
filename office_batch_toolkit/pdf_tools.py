@@ -165,8 +165,16 @@ def merge_pdfs(
                 emit_progress(progress_cb, idx, total, fname)
                 continue
 
+            aborted_mid_file = False
             for page in pages:
+                if is_cancelled(cancel_event):
+                    cancelled = True
+                    aborted_mid_file = True
+                    logger.warn(f"用户在合入 {fname} 时取消了 PDF 合并任务。")
+                    break
                 writer.add_page(page)
+            if aborted_mid_file:
+                break
 
             ok_count += 1
             total_pages += len(pages)

@@ -1,4 +1,4 @@
-"""附录 C 验收测试用例全覆盖脚本 (T-01 至 T-10) + 扩展边界用例。
+"""验收测试套件（自动化覆盖 T-01 至 T-07、T-09、T-10 及扩展回归用例；T-08 见 README.md）。
 
 运行方式：
     .venv\\Scripts\\python.exe -m unittest tests/test_acceptance.py -v
@@ -17,7 +17,8 @@ import openpyxl
 from PIL import Image
 from pypdf import PdfReader, PdfWriter
 
-from office_batch_toolkit.common import has_illegal_filename_chars, sanitize_filename_part
+from office_batch_toolkit.app import _collect_files_from_paths
+from office_batch_toolkit.common import TaskLogger, has_illegal_filename_chars, sanitize_filename_part
 from office_batch_toolkit.excel_tools import merge_excels, split_excel
 from office_batch_toolkit.file_tools import (
     apply_rename,
@@ -420,6 +421,32 @@ class AcceptanceTestSuite(unittest.TestCase):
         self.assertEqual(plan[0][1], ".txt")
         conflicts = find_rename_conflicts(plan)
         self.assertIn(0, conflicts)
+
+    # 回归测试：文件夹添加支持递归子目录扫描与扩展名过滤
+    def test_collect_files_from_paths_recursive(self) -> None:
+        root_dir = self.tmp_root / "nested_docs"
+        sub_dir = root_dir / "子目录A" / "更深目录"
+        sub_dir.mkdir(parents=True)
+        top_xlsx = root_dir / "top.xlsx"
+        deep_xlsx = sub_dir / "deep.xlsx"
+        ignored_txt = sub_dir / "note.txt"
+        top_xlsx.write_bytes(b"a")
+        deep_xlsx.write_bytes(b"b")
+        ignored_txt.write_text("ignore", encoding="utf-8")
+
+        found = _collect_files_from_paths([str(root_dir)], allowed_exts={".xlsx"})
+        found_names = {Path(p).name for p in found}
+        self.assertEqual(found_names, {"top.xlsx", "deep.xlsx"})
+
+    # 回归测试：TaskLogger 在 finish() 前即实时落盘，避免中途崩溃丢日志
+    def test_task_logger_flushes_immediately(self) -> None:
+        log_dir = self.tmp_root / "log_realtime"
+        logger = TaskLogger(log_dir, "实时日志测试")
+        logger.info("步骤 1 完成")
+        log_file = log_dir / "log.txt"
+        self.assertTrue(log_file.exists())
+        text = log_file.read_text(encoding="utf-8")
+        self.assertIn("步骤 1 完成", text)
 
 
 if __name__ == "__main__":

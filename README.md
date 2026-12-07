@@ -45,7 +45,8 @@
 1. **离线隐私承诺**：本软件完全在本地电脑运行，不联网、不登录、不上传任何文档与照片。
 2. **源文件只读保护**：默认绝不修改、移动或删除您的原文件；所有结果输出到源文件同级的 `output_时间戳` 文件夹（也可自定义目录）。
 3. **防覆盖机制**：若输出目录已存在同名文件，程序自动追加 `_2`、`_3`，不会覆盖旧文件。
-4. **日志排查**：每次运行都会在输出目录生成 `log.txt`，若遇异常请将 `log.txt` 发给卖家协助排查。
+4. **日志排查与脱敏提醒**：任务开始后会在输出目录实时追加写入 `log.txt`（仅保存本地；若输出目录无写权限会降级打印到 `stderr`）。注意日志中会记录本地文件路径、文件名及表头列名以便排查问题，**如需将 `log.txt` 发给他人协助排查，请先检查并脱敏工资表结构、姓名或路径等敏感信息**。
+5. **产物哈希校验**：通过 GitHub Actions / Release 下载的 `OfficeBatchToolkit.exe` 均附带 `OfficeBatchToolkit.exe.sha256` 校验文件，可在 PowerShell 中运行 `Get-FileHash .\OfficeBatchToolkit.exe -Algorithm SHA256` 核对一致性。
 5. **杀毒软件误报说明**：
    - 本程序使用 Python + PyInstaller 打包为免安装单文件 `.exe`，部分安全软件（如 360、电脑管家、Windows Defender）可能会对未购买商业代码签名的单文件程序误报。
    - **处理办法**：在弹窗中选择「允许运行」或「添加信任 / 恢复并信任」即可正常使用；也可断网运行验证程序无任何联网行为。
@@ -54,13 +55,13 @@
 
 ## 三、开发运行与一键打包
 
-### 本地开发运行
+### 本地开发运行（Python 3.10–3.13，CI 已验证 Windows Python 3.11）
 ```powershell
 cd office-batch-toolkit
 .venv\Scripts\python.exe -m office_batch_toolkit.app
 ```
 
-### 运行验收测试（覆盖附录 C T-01 至 T-10）
+### 运行自动化测试（覆盖 T-01 至 T-07、T-09、T-10 及回归用例）
 ```powershell
 .venv\Scripts\python.exe -m unittest tests/test_acceptance.py -v
 ```
@@ -74,7 +75,22 @@ cd office-batch-toolkit
 
 ---
 
-## 四、干净电脑上架前自测清单（对应 T-08）
+## 四、验收用例说明（T-01 至 T-10）
+
+| 编号 | 验收场景 | 验证方式 |
+| --- | --- | --- |
+| T-01 | 200 行工资表按姓名拆分，校验文件数、表头与总行数 | 自动化：`tests/test_acceptance.py` |
+| T-02 | 拆分键含空格/斜杠/空值、工资条模式、CSV GBK 自动回退 | 自动化：`tests/test_acceptance.py` |
+| T-03 | 合并 3 份同表头表 + 1 份异表头表（跳过异表头并记录差异列） | 自动化：`tests/test_acceptance.py` |
+| T-04 | 合并 5 个 PDF（含 1 个加密 PDF，跳过且不中断其余文件） | 自动化：`tests/test_acceptance.py` |
+| T-05 | PDF 按页码范围 / 每 N 页拆分及页码越界提前拦截 | 自动化：`tests/test_acceptance.py` |
+| T-06 | 100 个文件批量加前缀 + 序号重命名（原文件完好） | 自动化：`tests/test_acceptance.py` |
+| T-07 | 50 张照片压缩（含手机竖拍 EXIF 校正与 1 张损坏图跳过） | 自动化：`tests/test_acceptance.py` |
+| T-08 | 干净 Windows 电脑（无 Python）5 秒内启动、中文空格路径断网可用、EXE ≤ 60 MB | CI 校验体积与打包 + 下方人工自测清单 |
+| T-09 | 处理中途取消任务，保留已完成产物 | 自动化：`tests/test_acceptance.py` |
+| T-10 | 输出目录已有同名文件时再次运行，自动追加 `_2` 绝不覆盖 | 自动化：`tests/test_acceptance.py` |
+
+### 干净电脑上架前自测清单（T-08 人工项）
 
 在一台**未安装 Python** 的 Windows 10/11 64 位电脑（或虚拟机）上逐项确认：
 - [ ] 双击 `OfficeBatchToolkit.exe`，5 秒内弹出主窗口，无缺失 DLL 报错。

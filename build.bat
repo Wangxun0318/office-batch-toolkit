@@ -12,8 +12,9 @@ echo   OfficeBatchToolkit - PyInstaller Build
 echo ==================================================
 echo Using Python: %PYTHON_EXE%
 
-if exist build rmdir /s /q build
-if exist dist rmdir /s /q dist
+if exist "build\OfficeBatchToolkit" rmdir /s /q "build\OfficeBatchToolkit"
+if exist "dist\OfficeBatchToolkit.exe" del /f /q "dist\OfficeBatchToolkit.exe"
+if exist "dist\OfficeBatchToolkit.exe.sha256" del /f /q "dist\OfficeBatchToolkit.exe.sha256"
 
 "%PYTHON_EXE%" -m PyInstaller --noconfirm --clean --onefile --windowed --icon "assets\icon.ico" --add-data "assets\icon.ico;assets" --name "OfficeBatchToolkit" --exclude-module pandas --exclude-module numpy --exclude-module scipy --exclude-module matplotlib --exclude-module PyQt5 --exclude-module PyQt6 --exclude-module PySide6 --exclude-module pytest --exclude-module unittest office_batch_toolkit\app.py
 

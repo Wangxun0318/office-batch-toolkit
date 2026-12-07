@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 import tempfile
 import traceback
 from datetime import datetime
@@ -219,20 +220,29 @@ def format_bytes(size: int) -> str:
 
 
 class TaskLogger:
-    """将任务过程、中文错误原因与技术堆栈写入输出目录的 log.txt。"""
+    """将任务过程、中文错误原因与技术堆栈实时写入输出目录的 log.txt。"""
 
     def __init__(self, out_dir: str | os.PathLike[str], task_name: str) -> None:
         self.out_dir = Path(out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.log_path = self.out_dir / "log.txt"
         self.task_name = task_name
-        self._lines: list[str] = []
+        self.write_error: Optional[str] = None
         self.info(f"========== 开始任务：{task_name} ==========")
+        self.info("隐私提示：本日志仅保存在本地，可能包含文件名、路径或表头字段名，如需发给他人排查请先检查并脱敏。")
+
+    def _write_line(self, text: str) -> None:
+        try:
+            with open(self.log_path, "a", encoding="utf-8") as f:
+                f.write(text + "\n")
+        except OSError as exc:
+            if self.write_error is None:
+                self.write_error = str(exc)
+                print(f"[WARN] 无法写入日志文件 {self.log_path}：{exc}", file=sys.stderr)
 
     def _append(self, level: str, message: str) -> None:
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        line = f"[{ts}] [{level}] {message}"
-        self._lines.append(line)
+        self._write_line(f"[{ts}] [{level}] {message}")
 
     def info(self, message: str) -> None:
         self._append("INFO", message)
@@ -245,7 +255,7 @@ class TaskLogger:
         if exc is not None:
             tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).strip()
             if tb:
-                self._lines.append(tb)
+                self._write_line(tb)
 
     def finish(self, ok: int, failed: list[tuple[str, str]], cancelled: bool = False) -> str:
         status = "已取消（已完成结果已保留）" if cancelled else "已完成"
@@ -253,9 +263,4 @@ class TaskLogger:
         for fname, reason in failed:
             self.warn(f"失败项：{fname} -> {reason}")
         self.info(f"========== 结束任务：{self.task_name} ==========\n")
-        try:
-            with open(self.log_path, "a", encoding="utf-8") as f:
-                f.write("\n".join(self._lines) + "\n")
-        except OSError:
-            pass
-        return str(self.log_path)
+        return str(self.log_path) if self.log_path.exists() else ""

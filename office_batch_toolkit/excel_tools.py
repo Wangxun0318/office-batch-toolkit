@@ -661,7 +661,20 @@ def merge_excels(
         _apply_default_header_style(out_ws, 1, len(out_header))
         out_ws.freeze_panes = "A2"
 
-        for row in merged_rows:
+        for row_i, row in enumerate(merged_rows, start=1):
+            if row_i % 1000 == 0 and is_cancelled(cancel_event):
+                cancelled = True
+                logger.warn(f"用户在写入合并表时取消任务，已中止保存。")
+                out_wb.close()
+                log_file = logger.finish(0, failed, cancelled=True)
+                return make_result(
+                    0,
+                    failed,
+                    resolved_out_dir,
+                    total_rows=0,
+                    cancelled=True,
+                    log_file=log_file,
+                )
             out_ws.append(row)
 
         _auto_fit_columns(out_ws, len(out_header))

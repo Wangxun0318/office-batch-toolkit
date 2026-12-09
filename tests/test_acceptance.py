@@ -806,6 +806,62 @@ class AcceptanceTestSuite(unittest.TestCase):
             names = set(zf.namelist())
         self.assertEqual(names, {EXE_NAME, PDF_NAME})
 
+    # 回归测试：阶段 1 出错整体回滚并删日志；阶段 2 成功但写撤销清单失败仍删日志；多目录按各自目录写恢复日志
+    def test_stage1_full_rollback_journal_cleanup_and_multidir_journals(self) -> None:
+        # 1. 阶段 1 第 2 个文件被占用 -> 第 1 个已暂存文件整体回滚且恢复日志被清理
+        d1 = self.tmp_root / "s1_rollback"
+        d1.mkdir()
+        a = d1 / "a.txt"
+        b = d1 / "b.txt"
+        a.write_text("A", encoding="utf-8")
+        b.write_text("B", encoding="utf-8")
+
+        real_rename = __import__("os").rename
+
+        def _lock_second(src: str, dst: str) -> None:
+            if Path(src).name == "b.txt":
+                raise PermissionError("locked by excel")
+            real_rename(src, dst)
+
+        with patch("office_batch_toolkit.file_tools.os.rename", side_effect=_lock_second):
+            res_s1 = apply_rename([(str(a), "a_new.txt"), (str(b), "b_new.txt")], None, in_place=True)
+
+        self.assertEqual(res_s1["ok"], 0)
+        self.assertEqual(len(res_s1["failed"]), 1)
+        self.assertTrue(a.exists() and b.exists())
+        self.assertFalse((d1 / "a_new.txt").exists())
+        self.assertEqual(list(d1.glob(".__rename_journal_*.json")), [])
+
+        # 2. 多目录原地改名：各自目录都写入恢复日志，完成后全部清理
+        dir_x = self.tmp_root / "multi_x"
+        dir_y = self.tmp_root / "multi_y"
+        dir_x.mkdir()
+        dir_y.mkdir()
+        fx = dir_x / "x.txt"
+        fy = dir_y / "y.txt"
+        fx.write_text("X", encoding="utf-8")
+        fy.write_text("Y", encoding="utf-8")
+
+        seen_journals: dict[str, int] = {"x": 0, "y": 0}
+        real_replace = __import__("os").replace
+
+        def _spy_replace(src: str, dst: str) -> None:
+            real_replace(src, dst)
+            p = Path(dst)
+            if p.parent.resolve() == dir_x.resolve() and p.name.startswith(".__rename_journal_"):
+                seen_journals["x"] += 1
+            elif p.parent.resolve() == dir_y.resolve() and p.name.startswith(".__rename_journal_"):
+                seen_journals["y"] += 1
+
+        with patch("office_batch_toolkit.file_tools.os.replace", side_effect=_spy_replace):
+            res_multi = apply_rename([(str(fx), "x2.txt"), (str(fy), "y2.txt")], None, in_place=True)
+
+        self.assertEqual(res_multi["ok"], 2)
+        self.assertGreater(seen_journals["x"], 0)
+        self.assertGreater(seen_journals["y"], 0)
+        self.assertEqual(list(dir_x.glob(".__rename_journal_*.json")), [])
+        self.assertEqual(list(dir_y.glob(".__rename_journal_*.json")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -193,6 +193,12 @@ def find_rename_conflicts(
             if len(str(target_path)) > MAX_WINDOWS_PATH_LEN:
                 conflicts[idx] = f"目标完整路径超过 {MAX_WINDOWS_PATH_LEN} 字符，Windows 可能无法保存"
                 continue
+        else:
+            # 输出目录留空时按默认同级 output_YYYYMMDD_HHMMSS 估算目标路径长度
+            est_target = Path(src_str).parent / "output_20260101_000000" / new_name
+            if len(str(est_target)) > MAX_WINDOWS_PATH_LEN:
+                conflicts[idx] = f"默认输出路径预计超过 {MAX_WINDOWS_PATH_LEN} 字符，请缩短文件名或选择更浅的输出目录"
+                continue
 
         # Windows 路径大小写不敏感；原地改名按各自父目录分组判重，复制模式按统一输出目录判重
         scope = str(Path(src_str).parent).lower() if in_place else "__out__"
@@ -327,48 +333,56 @@ def apply_rename(
                 log_file=log_file,
             )
 
-        # 原地改名采用两阶段重命名 + 崩溃恢复日志 + 一次性撤销清单：
-        # 阶段 1 边暂存边更新崩溃恢复日志 .__rename_journal_*.json；
-        # 阶段 2 落盘为最终文件名（正常完成或回滚结束后自动清理恢复日志）。
+        # 原地改名采用两阶段重命名 + 按目录崩溃恢复日志 + 一次性撤销清单：
+        # 阶段 1 或阶段 2 遇任意错误/取消均整体回滚；仅在回滚本身失败时保留恢复日志。
         staged: list[tuple[str, Path, Path, str, str]] = []
         unchanged_items: list[tuple[str, str]] = []
-        journal_path = Path(resolved_out_dir) / f".__rename_journal_{make_timestamp()}_{uuid.uuid4().hex[:6]}.json"
+        journal_tag = f".__rename_journal_{make_timestamp()}_{uuid.uuid4().hex[:6]}.json"
+        journal_paths: dict[Path, Path] = {}
 
-        def _write_journal(
+        def _write_journals(
             entries_staged: list[tuple[str, Path, Path, str, str]],
             committed_map: Optional[dict[str, str]] = None,
         ) -> None:
-            tmp_j = journal_path.with_suffix(".tmp")
             cmap = committed_map or {}
-            try:
-                payload = []
-                for _, orig_p, tmp_p, _, _ in entries_staged:
-                    item_dict: dict[str, str] = {"orig": str(orig_p), "tmp": str(tmp_p)}
-                    if str(orig_p) in cmap:
-                        item_dict["final"] = cmap[str(orig_p)]
-                    payload.append(item_dict)
-                with open(tmp_j, "w", encoding="utf-8") as jf:
-                    json.dump(payload, jf, ensure_ascii=False)
-                os.replace(str(tmp_j), str(journal_path))
-            except OSError as exc:
-                logger.warn(f"写入崩溃恢复日志失败：{exc}")
+            by_dir: dict[Path, list[dict[str, str]]] = {}
+            for _, orig_p, tmp_p, _, _ in entries_staged:
+                parent_d = orig_p.parent.resolve()
+                item_dict: dict[str, str] = {"orig": str(orig_p), "tmp": str(tmp_p)}
+                if str(orig_p) in cmap:
+                    item_dict["final"] = cmap[str(orig_p)]
+                by_dir.setdefault(parent_d, []).append(item_dict)
+
+            for parent_d, payload in by_dir.items():
+                jpath = journal_paths.setdefault(parent_d, parent_d / journal_tag)
+                tmp_j = jpath.with_suffix(".tmp")
                 try:
-                    if tmp_j.exists():
-                        tmp_j.unlink()
+                    with open(tmp_j, "w", encoding="utf-8") as jf:
+                        json.dump(payload, jf, ensure_ascii=False)
+                    os.replace(str(tmp_j), str(jpath))
+                except OSError as exc:
+                    logger.warn(f"写入崩溃恢复日志失败：{exc}")
+                    try:
+                        if tmp_j.exists():
+                            tmp_j.unlink()
+                    except OSError:
+                        pass
+
+        def _cleanup_journals() -> None:
+            for jpath in journal_paths.values():
+                try:
+                    if jpath.exists():
+                        jpath.unlink()
                 except OSError:
                     pass
 
-        def _cleanup_journal() -> None:
-            try:
-                if journal_path.exists():
-                    journal_path.unlink()
-            except OSError:
-                pass
+        rollback_failed = False
 
         def _rollback_all(
             committed_list: list[tuple[Path, Path]],
             remaining_staged: list[tuple[str, Path, Path, str, str]],
         ) -> None:
+            nonlocal rollback_failed
             # 先把已落盘的文件暂移到临时名，再统一恢复原名（避免链式回滚冲突）
             rollback_temps: list[tuple[Path, Path]] = []
             for orig_p, final_p in reversed(committed_list):
@@ -378,6 +392,7 @@ def apply_rename(
                         os.rename(str(final_p), str(rb_tmp))
                         rollback_temps.append((rb_tmp, orig_p))
                     except Exception as rb_exc:
+                        rollback_failed = True
                         reason = f"回滚暂存失败（文件当前位于 {final_p.name}）：{rb_exc}"
                         logger.error(reason, rb_exc)
                         failed.append((orig_p.name, reason))
@@ -388,15 +403,19 @@ def apply_rename(
                 try:
                     if tmp_p.exists():
                         if orig_p.exists():
+                            rollback_failed = True
                             reason = f"回滚冲突：原文件名已被外部重建，临时文件保留在 {tmp_p.name}"
                             logger.error(reason)
                             failed.append((orig_p.name, reason))
                         else:
                             os.rename(str(tmp_p), str(orig_p))
                 except Exception as rb_exc:
+                    rollback_failed = True
                     reason = f"回滚恢复失败（临时文件残留 {tmp_p.name}）：{rb_exc}"
                     logger.error(reason, rb_exc)
                     failed.append((orig_p.name, reason))
+
+        rollback_triggered = False
 
         for idx, (src_str, new_name) in enumerate(items, start=1):
             src_path = Path(src_str)
@@ -404,6 +423,7 @@ def apply_rename(
 
             if is_cancelled(cancel_event):
                 cancelled = True
+                rollback_triggered = True
                 logger.warn(f"用户在阶段 1 取消了原地重命名，正在整体回滚已暂存的 {len(staged)} 个文件。")
                 _rollback_all([], staged)
                 staged.clear()
@@ -412,16 +432,22 @@ def apply_rename(
             emit_progress(progress_cb, idx - 1, total, orig_name)
 
             if not src_path.exists() or not src_path.is_file():
-                reason = "源文件不存在或已被移动"
-                logger.warn(f"跳过 {orig_name}：{reason}")
+                reason = "源文件不存在或已被移动（已整体回滚）"
+                logger.warn(f"阶段 1 中止 {orig_name}：{reason}")
                 failed.append((orig_name, reason))
-                continue
+                rollback_triggered = True
+                _rollback_all([], staged)
+                staged.clear()
+                break
 
             if has_illegal_filename_chars(new_name):
-                reason = f"目标文件名「{new_name}」包含非法字符或为系统保留名"
-                logger.warn(f"跳过 {orig_name}：{reason}")
+                reason = f"目标文件名「{new_name}」包含非法字符或为系统保留名（已整体回滚）"
+                logger.warn(f"阶段 1 中止 {orig_name}：{reason}")
                 failed.append((orig_name, reason))
-                continue
+                rollback_triggered = True
+                _rollback_all([], staged)
+                staged.clear()
+                break
 
             if src_path.name == new_name:
                 unchanged_items.append((src_str, str(src_path)))
@@ -436,23 +462,30 @@ def apply_rename(
             try:
                 os.rename(str(src_path), str(tmp_path))
                 staged.append((src_str, src_path, tmp_path, new_name, orig_name))
-                _write_journal(staged)
+                _write_journals(staged)
             except PermissionError as exc:
-                reason = "文件正被其他程序占用或无写入权限"
+                reason = "文件正被其他程序占用或无写入权限（已整体回滚）"
                 logger.error(f"{orig_name} -> {reason}", exc)
                 failed.append((orig_name, reason))
+                rollback_triggered = True
+                _rollback_all([], staged)
+                staged.clear()
+                break
             except Exception as exc:
-                reason = f"重命名失败：{exc}"
+                reason = f"重命名失败（已整体回滚）：{exc}"
                 logger.error(f"{orig_name} -> {reason}", exc)
                 failed.append((orig_name, reason))
+                rollback_triggered = True
+                _rollback_all([], staged)
+                staged.clear()
+                break
 
         # 阶段 2：落盘为最终文件名；任意取消或异常均触发整体回滚，确保不残留临时文件
         committed: list[tuple[Path, Path]] = []
         committed_records: list[tuple[str, str, str, str, bool]] = []
         committed_map: dict[str, str] = {}
-        rollback_triggered = False
 
-        if not cancelled:
+        if not cancelled and not rollback_triggered:
             for done_i, (src_str, src_path, tmp_path, new_name, orig_name) in enumerate(staged, start=1):
                 if is_cancelled(cancel_event):
                     cancelled = True
@@ -468,7 +501,7 @@ def apply_rename(
                     committed.append((src_path, Path(final_path)))
                     committed_records.append((src_str, final_path, orig_name, new_name, renamed_conflict))
                     committed_map[str(src_path)] = final_path
-                    _write_journal(staged, committed_map)
+                    _write_journals(staged, committed_map)
                 except Exception as exc:
                     reason = f"重命名失败（已整体回滚）：{exc}"
                     logger.error(f"{orig_name} -> {reason}", exc)
@@ -507,8 +540,9 @@ def apply_rename(
                     logger.error(reason, exc)
                     failed.append((Path(undo_path_str).name, reason))
 
-        if not failed:
-            _cleanup_journal()
+        # 仅在回滚本身失败（存在残留临时文件）时保留恢复日志；正常完成或完整回滚均清理日志
+        if not rollback_failed:
+            _cleanup_journals()
 
     cancel_note = "原地改名已整体回滚" if in_place else "已完成结果已保留"
     log_file = logger.finish(ok_count, failed, cancelled=cancelled, cancel_note=cancel_note)

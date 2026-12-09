@@ -156,8 +156,8 @@ def get_excel_columns(
     header_row: int = 1,
 ) -> list[str]:
     """读取指定工作表和表头行的列名列表（供界面下拉框调用）。"""
-    if header_row < 1:
-        raise ValueError("表头行号必须大于等于 1。")
+    if header_row < 1 or header_row > 50:
+        raise ValueError("表头行号必须在 1 至 50 之间。")
     p = Path(src)
     if not p.exists():
         raise FileNotFoundError(f"文件不存在：{p.name}")
@@ -303,8 +303,8 @@ def split_excel(
         log_file = logger.finish(0, failed)
         return make_result(0, failed, resolved_out_dir, log_file=log_file)
 
-    if header_row < 1:
-        reason = "表头行号无效，请输入大于等于 1 的整数"
+    if header_row < 1 or header_row > 50:
+        reason = "表头行号无效，请输入 1 至 50 之间的整数"
         failed.append((fname, reason))
         log_file = logger.finish(0, failed)
         return make_result(0, failed, resolved_out_dir, log_file=log_file)
@@ -660,8 +660,8 @@ def merge_excels(
                 row_slice.append(fname)
             file_rows.append(row_slice)
 
-        if len(merged_rows) + len(file_rows) + 1 > MAX_MERGE_ROWS:
-            reason = f"单次合并总行数超过 {MAX_MERGE_ROWS:,} 行上限，请分批处理"
+        if len(merged_rows) + len(file_rows) > MAX_MERGE_ROWS:
+            reason = f"单次合并数据总行数超过 {MAX_MERGE_ROWS:,} 行上限，请分批处理"
             logger.error(reason)
             failed.append((fname, reason))
             log_file = logger.finish(0, failed, cancelled=cancelled)

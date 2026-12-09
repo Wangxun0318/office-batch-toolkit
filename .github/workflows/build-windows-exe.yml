@@ -16,6 +16,8 @@ jobs:
   build-exe:
     name: Test & Build OfficeBatchToolkit.exe
     runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
 
     steps:
       - name: Checkout repository

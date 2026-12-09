@@ -15,6 +15,16 @@ PDF_NAME = "办公批量小工具箱_使用说明.pdf"
 MAX_EXE_MB = 60.0
 
 
+def _safe_print(text: str, stream: object = None) -> None:
+    target = stream if stream is not None else sys.stdout
+    try:
+        print(text, file=target)  # type: ignore[arg-type]
+    except UnicodeEncodeError:
+        enc = getattr(target, "encoding", None) or "ascii"
+        safe = text.encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe, file=target)  # type: ignore[arg-type]
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -54,9 +64,9 @@ def package_release(dist_dir: Path | None = None, pdf_path: Path | None = None) 
     zip_sha = _sha256_file(zip_path)
     (dist / f"{ZIP_NAME}.sha256").write_text(f"{zip_sha}  {ZIP_NAME}", encoding="ascii")
 
-    print(f"[INFO] EXE: {exe_path} ({exe_mb:.2f} MB) | SHA256: {exe_sha}")
-    print(f"[INFO] PDF: {manual_pdf} ({manual_pdf.stat().st_size / 1024.0:.1f} KB)")
-    print(f"[INFO] ZIP: {zip_path} ({zip_mb:.2f} MB) | SHA256: {zip_sha}")
+    _safe_print(f"[INFO] EXE: {exe_path} ({exe_mb:.2f} MB) | SHA256: {exe_sha}")
+    _safe_print(f"[INFO] PDF: {manual_pdf} ({manual_pdf.stat().st_size / 1024.0:.1f} KB)")
+    _safe_print(f"[INFO] ZIP: {zip_path} ({zip_mb:.2f} MB) | SHA256: {zip_sha}")
     return zip_path
 
 
@@ -64,5 +74,5 @@ if __name__ == "__main__":
     try:
         package_release()
     except Exception as exc:
-        print(f"[ERROR] {exc}", file=sys.stderr)
+        _safe_print(f"[ERROR] {exc}", stream=sys.stderr)
         sys.exit(1)

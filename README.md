@@ -68,12 +68,20 @@ cd office-batch-toolkit
 .venv\Scripts\python.exe -m unittest tests/test_acceptance.py -v
 ```
 
-### 一键打包单文件 EXE
+### 一键打包发布压缩包（EXE + PDF 使用说明）
 双击或命令行执行：
 ```powershell
 .\build.bat
 ```
-产物位于 `dist\OfficeBatchToolkit.exe`（目标体积 60 MB 以内）。
+产物位于 `dist\` 目录：
+- `dist\OfficeBatchToolkit.exe`（单文件程序，硬门禁 ≤ 60 MB）
+- `dist\OfficeBatchToolkit.zip`（交付压缩包，内含 `OfficeBatchToolkit.exe` 与 `办公批量小工具箱_使用说明.pdf`）
+- `dist\OfficeBatchToolkit.zip.sha256` / `dist\OfficeBatchToolkit.exe.sha256`（SHA-256 校验文件）
+
+如需在更新功能后重新生成中文 PDF 使用说明：
+```powershell
+.venv\Scripts\python.exe docs\generate_manual_pdf.py
+```
 
 ---
 

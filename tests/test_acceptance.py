@@ -12,6 +12,7 @@ import shutil
 import tempfile
 import threading
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -787,6 +788,23 @@ class AcceptanceTestSuite(unittest.TestCase):
         res_again = undo_rename(undo_p)
         self.assertEqual(res_again["ok"], 0)
         self.assertIn("已使用过", res_again["failed"][0][1])
+
+    # 回归测试：发布打包脚本将 EXE 与 PDF 使用说明打进 zip 并生成对应 SHA-256
+    def test_package_release_zip_contains_exe_and_pdf_manual(self) -> None:
+        from docs.package_release import EXE_NAME, PDF_NAME, package_release
+
+        fake_dist = self.tmp_root / "fake_dist"
+        fake_dist.mkdir()
+        (fake_dist / EXE_NAME).write_bytes(b"MZ-fake-exe-payload")
+
+        zip_path = package_release(dist_dir=fake_dist)
+        self.assertTrue(zip_path.exists())
+        self.assertTrue((fake_dist / f"{EXE_NAME}.sha256").exists())
+        self.assertTrue((fake_dist / f"{zip_path.name}.sha256").exists())
+
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            names = set(zf.namelist())
+        self.assertEqual(names, {EXE_NAME, PDF_NAME})
 
 
 if __name__ == "__main__":

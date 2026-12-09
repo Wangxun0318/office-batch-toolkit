@@ -36,38 +36,40 @@ jobs:
       - name: Run acceptance and regression tests
         run: python -m unittest tests/test_acceptance.py -v
 
-      - name: Build single-file EXE via build.bat
+      - name: Build single-file EXE and release ZIP via build.bat
         shell: cmd
         run: .\build.bat
 
-      - name: Verify EXE output, size, and generate SHA-256
+      - name: Verify ZIP contents and publish checksum summary
         shell: pwsh
         run: |
           $exePath = "dist\OfficeBatchToolkit.exe"
-          $hashPath = "dist\OfficeBatchToolkit.exe.sha256"
-          if (-not (Test-Path $exePath)) {
-            Write-Error "Build artifact not found: $exePath"
-            exit 1
+          $zipPath = "dist\OfficeBatchToolkit.zip"
+          $exeHashFile = "dist\OfficeBatchToolkit.exe.sha256"
+          $zipHashFile = "dist\OfficeBatchToolkit.zip.sha256"
+          foreach ($f in @($exePath, $zipPath, $exeHashFile, $zipHashFile)) {
+            if (-not (Test-Path $f)) {
+              Write-Error "Expected artifact missing: $f"
+              exit 1
+            }
           }
-          $sizeMB = [math]::Round((Get-Item $exePath).Length / 1MB, 2)
-          $hash = (Get-FileHash -Path $exePath -Algorithm SHA256).Hash.ToLower()
-          "$hash  OfficeBatchToolkit.exe" | Out-File -FilePath $hashPath -Encoding ascii -NoNewline
-          Write-Host "Built $exePath ($sizeMB MB)"
-          Write-Host "SHA256: $hash"
-          if ($sizeMB -gt 60) {
-            Write-Error "EXE size ($sizeMB MB) exceeds the 60 MB limit."
-            exit 1
-          }
-          "### Build Artifact Checksum" >> $env:GITHUB_STEP_SUMMARY
-          "- **File**: ``OfficeBatchToolkit.exe`` ($sizeMB MB)" >> $env:GITHUB_STEP_SUMMARY
-          "- **SHA-256**: ``$hash``" >> $env:GITHUB_STEP_SUMMARY
+          $exeMB = [math]::Round((Get-Item $exePath).Length / 1MB, 2)
+          $zipMB = [math]::Round((Get-Item $zipPath).Length / 1MB, 2)
+          $exeHash = (Get-Content $exeHashFile -Raw).Trim()
+          $zipHash = (Get-Content $zipHashFile -Raw).Trim()
+          "### Release Package Checksums" >> $env:GITHUB_STEP_SUMMARY
+          "- **ZIP Package**: ``OfficeBatchToolkit.zip`` ($zipMB MB, contains ``OfficeBatchToolkit.exe`` + ``办公批量小工具箱_使用说明.pdf``)" >> $env:GITHUB_STEP_SUMMARY
+          "- **ZIP SHA-256**: ``$zipHash``" >> $env:GITHUB_STEP_SUMMARY
+          "- **EXE Size**: $exeMB MB" >> $env:GITHUB_STEP_SUMMARY
+          "- **EXE SHA-256**: ``$exeHash``" >> $env:GITHUB_STEP_SUMMARY
 
-      - name: Upload OfficeBatchToolkit.exe and SHA-256 artifact
+      - name: Upload release ZIP (EXE + PDF manual) and SHA-256 artifact
         uses: actions/upload-artifact@v4
         with:
           name: OfficeBatchToolkit-${{ github.sha }}
           path: |
-            dist/OfficeBatchToolkit.exe
+            dist/OfficeBatchToolkit.zip
+            dist/OfficeBatchToolkit.zip.sha256
             dist/OfficeBatchToolkit.exe.sha256
           if-no-files-found: error
           retention-days: 30
@@ -77,6 +79,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/OfficeBatchToolkit.exe
+            dist/OfficeBatchToolkit.zip
+            dist/OfficeBatchToolkit.zip.sha256
             dist/OfficeBatchToolkit.exe.sha256
           generate_release_notes: true

@@ -159,9 +159,7 @@ def find_rename_conflicts(
 
     out_dir_path: Optional[Path] = None
     if not in_place and out_dir and str(out_dir).strip():
-        candidate_out = Path(out_dir).expanduser()
-        if candidate_out.exists() and candidate_out.is_dir():
-            out_dir_path = candidate_out.resolve()
+        out_dir_path = Path(out_dir).expanduser().resolve()
 
     for idx, (src_str, new_name) in enumerate(plan):
         if not new_name or not new_name.strip():

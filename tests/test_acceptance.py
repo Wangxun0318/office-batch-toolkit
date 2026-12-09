@@ -862,6 +862,26 @@ class AcceptanceTestSuite(unittest.TestCase):
         self.assertEqual(list(dir_x.glob(".__rename_journal_*.json")), [])
         self.assertEqual(list(dir_y.glob(".__rename_journal_*.json")), [])
 
+        # 3. 阶段 2 正常完成但写撤销清单失败（failed 非空）-> 恢复日志仍必须被清理，避免下次误还原
+        d3 = self.tmp_root / "s2_undo_fail"
+        d3.mkdir()
+        u1 = d3 / "doc.txt"
+        u1.write_text("hello", encoding="utf-8")
+        real_open = open
+
+        def _fail_undo_open(file, mode="r", *args, **kwargs):
+            if "w" in str(mode) and "rename_undo_" in str(file):
+                raise PermissionError("cannot write undo json")
+            return real_open(file, mode, *args, **kwargs)
+
+        with patch("builtins.open", side_effect=_fail_undo_open):
+            res_u = apply_rename([(str(u1), "doc_renamed.txt")], None, in_place=True)
+
+        self.assertEqual(res_u["ok"], 1)
+        self.assertTrue(any("撤销清单写入失败" in r for _, r in res_u["failed"]))
+        self.assertTrue((d3 / "doc_renamed.txt").exists())
+        self.assertEqual(list(d3.glob(".__rename_journal_*.json")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

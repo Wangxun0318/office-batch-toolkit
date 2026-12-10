@@ -922,7 +922,7 @@ def merge_excels(
                             cur_file_rows += 1
                 elif ext == ".xls":
                     assert xls_rows is not None
-                    for raw_r in xls_rows[1:]:
+                    for row_pos, raw_r in enumerate(xls_rows[1:], start=1):
                         if cur_file_rows % 2000 == 0 and is_cancelled(cancel_event):
                             cancelled = True
                             break
@@ -937,7 +937,7 @@ def merge_excels(
                         if total_rows + cur_file_rows + 1 > MAX_MERGE_ROWS:
                             limit_exceeded = True
                             rest_cnt = cur_file_rows + 1
-                            for rem_r in xls_rows[1 + cur_file_rows + 1 :]:
+                            for rem_r in xls_rows[row_pos + 1 :]:
                                 if not _is_row_empty(rem_r[:col_count]):
                                     rest_cnt += 1
                             overflow_total_in_file = rest_cnt

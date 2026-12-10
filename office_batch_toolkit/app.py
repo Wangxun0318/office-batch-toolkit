@@ -73,6 +73,37 @@ def _open_path_in_explorer(path_str: str) -> None:
         messagebox.showwarning("提示", f"无法自动打开路径，请手动前往：\n{path_str}")
 
 
+def _acquire_single_instance_mutex() -> Any:
+    """在 Windows 上通过命名互斥量阻止同时运行多个实例，防止并发原地改名与输出目录竞态。"""
+    if sys.platform != "win32":
+        return None
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.wintypes.BOOL, ctypes.c_wchar_p]
+        kernel32.CreateMutexW.restype = ctypes.wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
+        kernel32.CloseHandle.restype = ctypes.wintypes.BOOL
+
+        handle = kernel32.CreateMutexW(None, False, "Local\\OfficeBatchToolkit_SingleInstance")
+        if not handle:
+            return None
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            kernel32.CloseHandle(handle)
+            return False
+        return (kernel32, handle)
+    except Exception:
+        return None
+
+
+def _release_single_instance_mutex(mutex_obj: Any) -> None:
+    if isinstance(mutex_obj, tuple) and len(mutex_obj) == 2:
+        kernel32, handle = mutex_obj
+        try:
+            kernel32.CloseHandle(handle)
+        except Exception:
+            pass
+
+
 def _enable_high_dpi() -> None:
     if sys.platform != "win32":
         return
@@ -1575,6 +1606,7 @@ class OfficeBatchApp:
         self.img_rule_mode_var = tk.StringVar(value="max_edge")
         self.img_size_var = tk.IntVar(value=1600)
         self.img_quality_var = tk.IntVar(value=85)
+        self._syncing_quality = False
         self.img_keep_png_var = tk.BooleanVar(value=True)
         self.img_out_dir_var = tk.StringVar(value="")
 
@@ -1599,17 +1631,27 @@ class OfficeBatchApp:
         r2 = ttk.Frame(param_box)
         r2.pack(fill="x", pady=(4, 2))
         ttk.Label(r2, text="JPG 质量：").pack(side="left")
-        self.img_quality_desc_var = tk.StringVar(value="85（画质与体积均衡，推荐发群/办公）")
+        self.img_quality_desc_var = tk.StringVar(value="85（画质与体积均衡，推荐发群/日常办公）")
         self.img_quality_scale = ttk.Scale(
             r2,
             from_=60,
             to=95,
             orient="horizontal",
-            length=200,
-            command=self._on_quality_change,
+            length=180,
+            command=self._on_quality_scale_change,
         )
         self.img_quality_scale.set(85)
-        self.img_quality_scale.pack(side="left", padx=(4, 10))
+        self.img_quality_scale.pack(side="left", padx=(4, 6))
+        self.img_quality_spin = ttk.Spinbox(
+            r2,
+            from_=60,
+            to=95,
+            increment=1,
+            width=4,
+            textvariable=self.img_quality_var,
+        )
+        self.img_quality_spin.pack(side="left", padx=(0, 10))
+        self.img_quality_var.trace_add("write", lambda *_args: self._on_quality_var_change())
         ttk.Label(r2, textvariable=self.img_quality_desc_var, style="Hint.TLabel").pack(side="left")
 
         r3 = ttk.Frame(param_box)
@@ -1624,9 +1666,7 @@ class OfficeBatchApp:
 
         self.image_bar = self._build_action_bar(parent, "开始压缩", self._start_image_task)
 
-    def _on_quality_change(self, val: str) -> None:
-        q = int(round(float(val)))
-        self.img_quality_var.set(q)
+    def _update_quality_desc(self, q: int) -> None:
         if q < 75:
             tip = "体积更小，适合微信发群/快速上传"
         elif q <= 86:
@@ -1634,6 +1674,32 @@ class OfficeBatchApp:
         else:
             tip = "高画质，适合打印与长期存档"
         self.img_quality_desc_var.set(f"{q}（{tip}）")
+
+    def _on_quality_scale_change(self, val: str) -> None:
+        if self._syncing_quality:
+            return
+        q = max(60, min(95, int(round(float(val)))))
+        self._syncing_quality = True
+        try:
+            self.img_quality_var.set(q)
+            self._update_quality_desc(q)
+        finally:
+            self._syncing_quality = False
+
+    def _on_quality_var_change(self) -> None:
+        if self._syncing_quality:
+            return
+        try:
+            q = int(self.img_quality_var.get())
+        except (TypeError, ValueError, tk.TclError):
+            return
+        if 60 <= q <= 95:
+            self._syncing_quality = True
+            try:
+                self.img_quality_scale.set(q)
+                self._update_quality_desc(q)
+            finally:
+                self._syncing_quality = False
 
     def _image_refresh_tree(self) -> None:
         self.image_tree.delete(*self.image_tree.get_children())
@@ -1749,7 +1815,13 @@ class OfficeBatchApp:
             "size": size_px,
             "keep_png_alpha": bool(self.img_keep_png_var.get()),
         }
-        quality = int(self.img_quality_var.get())
+        try:
+            quality = int(self.img_quality_var.get())
+            if not (60 <= quality <= 95):
+                raise ValueError
+        except Exception:
+            messagebox.showwarning("提示", "JPG 质量请填写 60 至 95 之间的整数。")
+            return
         out_dir = self.img_out_dir_var.get().strip() or None
         files_snapshot = list(self.image_files)
 
@@ -2010,8 +2082,15 @@ class OfficeBatchApp:
             f"• 输出位置：{out_dir or '未生成'}",
         ]
 
-        # 补充关键核对指标（总页数 / 压缩前后体积 / 重名自动改名数）
-        if self._active_task_kind == "pdf_merge" and result.get("total_pages"):
+        # 补充关键核对指标（合并总行数/空表提示 / 总页数 / 压缩前后体积 / 重名自动改名数）
+        if self._active_task_kind == "excel_merge" and ok_cnt > 0:
+            summary_lines.append(f"• 共合并数据：{int(result.get('total_rows', 0)):,} 行")
+            empty_list: list[str] = list(result.get("empty_files", []))
+            if empty_list:
+                preview_empty = "、".join(empty_list[:3])
+                more = f" 等 {len(empty_list)} 个" if len(empty_list) > 3 else ""
+                summary_lines.append(f"• 其中 {len(empty_list)} 个文件 0 行数据（{preview_empty}{more}）")
+        elif self._active_task_kind == "pdf_merge" and result.get("total_pages"):
             summary_lines.append(f"• 合并后总页数：{result['total_pages']} 页")
         elif self._active_task_kind == "image_resize" and ok_cnt > 0:
             orig_b = int(result.get("orig_bytes", 0))
@@ -2068,9 +2147,19 @@ class OfficeBatchApp:
 
 def main() -> None:
     _enable_high_dpi()
-    root = tk.Tk()
-    OfficeBatchApp(root)
-    root.mainloop()
+    mutex = _acquire_single_instance_mutex()
+    if mutex is False:
+        tmp_root = tk.Tk()
+        tmp_root.withdraw()
+        messagebox.showinfo("提示", f"{__app_name__} 已在运行中，请勿同时打开多个窗口。")
+        tmp_root.destroy()
+        return
+    try:
+        root = tk.Tk()
+        OfficeBatchApp(root)
+        root.mainloop()
+    finally:
+        _release_single_instance_mutex(mutex)
 
 
 if __name__ == "__main__":

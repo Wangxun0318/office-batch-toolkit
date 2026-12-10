@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import os
+import re
 from collections import OrderedDict
 from copy import copy
 from pathlib import Path
@@ -30,6 +31,78 @@ SUPPORTED_SPLIT_EXTS = {".xlsx", ".xls", ".csv"}
 SUPPORTED_MERGE_EXTS = {".xlsx", ".xls", ".csv"}
 MAX_MERGE_ROWS = 1_000_000
 MAX_SPLIT_GROUPS = 1_000
+
+_CSV_INT_RE = re.compile(r"^-?(0|[1-9]\d*)$")
+_CSV_FLOAT_RE = re.compile(r"^-?(0|[1-9]\d*)\.\d+$")
+_CSV_TEXT_HEADER_KEYWORDS = ("身份证", "电话", "手机", "编号", "卡号", "订单号", "编码", "工号")
+
+
+def _infer_csv_numeric_columns(
+    headers: list[str],
+    rows: list[list[Any]],
+    logger: Optional[TaskLogger] = None,
+) -> list[list[Any]]:
+    """对 CSV 数据行做保守的列级数值推断（全列均为安全纯数字才转 int/float，有一格不符则整列留文本）。"""
+    if not headers or not rows:
+        return rows
+
+    col_count = len(headers)
+    col_types: dict[int, str] = {}  # col_idx -> "int" | "float"
+
+    for c_idx in range(col_count):
+        h_name = headers[c_idx]
+        if any(kw in h_name for kw in _CSV_TEXT_HEADER_KEYWORDS):
+            continue
+
+        has_non_empty = False
+        has_float = False
+        valid = True
+        for row in rows:
+            val = row[c_idx] if c_idx < len(row) else None
+            if val is None:
+                continue
+            if not isinstance(val, str):
+                valid = False
+                break
+            s = val.strip()
+            if s == "":
+                continue
+            has_non_empty = True
+            # 超过 15 位数字（如 18 位身份证/长单号）一律留文本，避免浮点精度丢失
+            digits_only = s.lstrip("-").replace(".", "")
+            if len(digits_only) > 15:
+                valid = False
+                break
+            if _CSV_INT_RE.match(s):
+                continue
+            if _CSV_FLOAT_RE.match(s):
+                has_float = True
+                continue
+            valid = False
+            break
+
+        if valid and has_non_empty:
+            col_types[c_idx] = "float" if has_float else "int"
+
+    if not col_types:
+        return rows
+
+    converted: list[list[Any]] = []
+    for row in rows:
+        new_row = list(row)
+        for c_idx, kind in col_types.items():
+            if c_idx >= len(new_row):
+                continue
+            val = new_row[c_idx]
+            if isinstance(val, str) and val.strip() != "":
+                s = val.strip()
+                new_row[c_idx] = float(s) if kind == "float" else int(s)
+        converted.append(new_row)
+
+    if logger is not None:
+        inferred_names = [headers[i] or f"第{i + 1}列" for i in sorted(col_types)]
+        logger.info(f"CSV 数值列已按数值类型写入：{', '.join(inferred_names)}")
+    return converted
 
 
 def _trim_trailing_empty(values: list[Any]) -> list[Any]:
@@ -410,7 +483,7 @@ def split_excel(
         log_file = logger.finish(0, failed)
         return make_result(0, failed, resolved_out_dir, log_file=log_file)
 
-    # 按唯一值分组，保持首次出现顺序
+    # 按唯一值分组，保持首次出现顺序（CSV 先按原始字符串分组，避免 100.50 与 100.5 改变分组键）
     groups: OrderedDict[str, list[int]] = OrderedDict()
     for r_i in data_indices:
         row = rows_values[r_i]
@@ -422,6 +495,13 @@ def split_excel(
         else:
             group_key = str(raw_val).strip()
         groups.setdefault(group_key, []).append(r_i)
+
+    # CSV 来源：分组完成后，对数据区做保守的列级数值推断（表头行上方标题行不参与）
+    if ext == ".csv":
+        data_rows_raw = [rows_values[r_i][:col_count] for r_i in data_indices]
+        data_rows_typed = _infer_csv_numeric_columns(headers, data_rows_raw, logger=logger)
+        for r_i, typed_row in zip(data_indices, data_rows_typed):
+            rows_values[r_i] = typed_row
 
     base_stem = sanitize_filename_part(src_path.stem, empty_fallback="拆分结果")
     total_groups = len(groups)
@@ -558,6 +638,7 @@ def merge_excels(
     total = len(src_paths)
     base_header: Optional[list[str]] = None
     merged_rows: list[list[Any]] = []
+    empty_files: list[str] = []
     ok_files = 0
     cancelled = False
 
@@ -653,7 +734,7 @@ def merge_excels(
                 continue
 
         col_count = len(base_header)
-        file_rows: list[list[Any]] = []
+        raw_data_rows: list[list[Any]] = []
         for raw_r in rows[1:]:
             if col_order is not None:
                 row_slice = [raw_r[c_idx] if c_idx < len(raw_r) else None for c_idx in col_order]
@@ -663,12 +744,25 @@ def merge_excels(
                     row_slice.extend([None] * (col_count - len(row_slice)))
             if _is_row_empty(row_slice):
                 continue
+            raw_data_rows.append(row_slice)
+
+        if ext == ".csv" and raw_data_rows:
+            raw_data_rows = _infer_csv_numeric_columns(base_header, raw_data_rows, logger=logger)
+
+        file_rows: list[list[Any]] = []
+        for row_slice in raw_data_rows:
             if add_source_col:
-                row_slice.append(fname)
+                row_slice = list(row_slice) + [fname]
             file_rows.append(row_slice)
 
         if len(merged_rows) + len(file_rows) > MAX_MERGE_ROWS:
-            reason = f"单次合并数据总行数超过 {MAX_MERGE_ROWS:,} 行上限，请分批处理"
+            cur_total = len(merged_rows)
+            add_cnt = len(file_rows)
+            sum_cnt = cur_total + add_cnt
+            reason = (
+                f"已累计 {cur_total:,} 行，本文件 {add_cnt:,} 行，合计 {sum_cnt:,} 行，"
+                f"超过单次合并 {MAX_MERGE_ROWS:,} 行上限，请分批处理"
+            )
             logger.error(reason)
             failed.append((fname, reason))
             log_file = logger.finish(0, failed, cancelled=cancelled)
@@ -677,10 +771,13 @@ def merge_excels(
                 failed,
                 resolved_out_dir,
                 total_rows=0,
+                empty_files=empty_files,
                 cancelled=cancelled,
                 log_file=log_file,
             )
 
+        if not file_rows:
+            empty_files.append(fname)
         merged_rows.extend(file_rows)
         ok_files += 1
         logger.info(f"已读取 {fname}：{len(file_rows)} 行数据")
@@ -729,13 +826,22 @@ def merge_excels(
         _auto_fit_columns(out_ws, len(out_header))
         out_wb.save(target_path)
         out_wb.close()
-        logger.info(f"合并完成，输出文件：{target_path}，共合并 {ok_files} 个文件、{len(merged_rows)} 行数据。")
+        empty_note = f"（其中 {len(empty_files)} 个文件 0 行数据：{', '.join(empty_files)}）" if empty_files else ""
+        logger.info(f"合并完成，输出文件：{target_path}，共合并 {ok_files} 个文件、{len(merged_rows):,} 行数据{empty_note}。")
     except Exception as exc:
         reason = f"保存合并结果失败：{exc}"
         logger.error(reason, exc)
         failed.append((Path(target_path).name, reason))
         log_file = logger.finish(0, failed, cancelled=cancelled)
-        return make_result(0, failed, resolved_out_dir, total_rows=0, cancelled=cancelled, log_file=log_file)
+        return make_result(
+            0,
+            failed,
+            resolved_out_dir,
+            total_rows=0,
+            empty_files=empty_files,
+            cancelled=cancelled,
+            log_file=log_file,
+        )
 
     log_file = logger.finish(ok_files, failed, cancelled=cancelled)
     return make_result(
@@ -744,6 +850,7 @@ def merge_excels(
         out_dir=resolved_out_dir,
         output_file=target_path,
         total_rows=len(merged_rows),
+        empty_files=empty_files,
         cancelled=cancelled,
         log_file=log_file,
     )

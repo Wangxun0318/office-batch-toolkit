@@ -985,6 +985,73 @@ class AcceptanceTestSuite(unittest.TestCase):
         ver_text = ver_file.read_text(encoding="utf-8")
         self.assertIn(f"StringStruct('ProductVersion', '{__version__}')", ver_text)
 
+    # 回归测试：CSV 数值列保守推断（001/18位身份证/N/A留文本，100.50转数值且保分组键）、合并空表统计与超限累计明细
+    def test_csv_numeric_inference_empty_merge_and_limit_message(self) -> None:
+        # 1. CSV 拆分数值推断边界全覆盖
+        csv_p = self.tmp_root / "csv_types.csv"
+        csv_p.write_text(
+            "分组,编码,前导零,长数字,混杂列,金额,件数\n"
+            "100.50,123456,001,110101199001011234,10,100.50,3\n"
+            "100.50,123457,002,110101199001011235,N/A,200.00,5\n",
+            encoding="utf-8",
+        )
+        out_csv = self.tmp_root / "out_csv_types"
+        res_split = split_excel(csv_p, None, "分组", out_csv, None)
+        self.assertEqual(res_split["ok"], 1)
+        # 分组键保留原始字符串 "100.50"，不会变成 "100.5"
+        expected_file = out_csv / "csv_types_100.50.xlsx"
+        self.assertTrue(expected_file.exists())
+
+        wb_out = openpyxl.load_workbook(expected_file)
+        ws_out = wb_out.active
+        # 编码（表头含“编码”）、前导零（001）、长数字（18位）、混杂列（含 N/A）均应保留 str
+        self.assertIsInstance(ws_out.cell(2, 2).value, str)
+        self.assertEqual(ws_out.cell(2, 3).value, "001")
+        self.assertIsInstance(ws_out.cell(2, 3).value, str)
+        self.assertEqual(ws_out.cell(2, 4).value, "110101199001011234")
+        self.assertIsInstance(ws_out.cell(2, 4).value, str)
+        self.assertEqual(ws_out.cell(2, 5).value, "10")
+        self.assertIsInstance(ws_out.cell(2, 5).value, str)
+        # 金额 -> float，件数 -> int
+        self.assertIsInstance(ws_out.cell(2, 6).value, float)
+        self.assertAlmostEqual(ws_out.cell(2, 6).value, 100.5)
+        self.assertIsInstance(ws_out.cell(2, 7).value, int)
+        self.assertEqual(ws_out.cell(2, 7).value, 3)
+        wb_out.close()
+
+        log_csv = (out_csv / "log.txt").read_text(encoding="utf-8")
+        self.assertIn("金额", log_csv)
+        self.assertIn("件数", log_csv)
+
+        # 2. 多表合并：含 1 个 0 行空表时 ok 仍计入，但 empty_files 明确记录
+        f_data = self.tmp_root / "merge_data.csv"
+        f_data.write_text("姓名,金额\n张三,100.50\n", encoding="utf-8")
+        f_empty = self.tmp_root / "merge_empty.xlsx"
+        wb_e = openpyxl.Workbook()
+        wb_e.active.append(["姓名", "金额"])
+        wb_e.save(f_empty)
+        wb_e.close()
+
+        out_m = self.tmp_root / "out_merge_empty"
+        res_m = merge_excels([f_data, f_empty], out_m, False, None)
+        self.assertEqual(res_m["ok"], 2)
+        self.assertEqual(res_m["total_rows"], 1)
+        self.assertEqual(res_m["empty_files"], ["merge_empty.xlsx"])
+        self.assertIn("0 行数据", (out_m / "log.txt").read_text(encoding="utf-8"))
+
+        # 3. 合并超限报错应写清“已累计 / 本文件 / 合计”
+        f_big1 = self.tmp_root / "big1.csv"
+        f_big2 = self.tmp_root / "big2.csv"
+        f_big1.write_text("A\n1\n2\n3\n", encoding="utf-8")
+        f_big2.write_text("A\n4\n5\n", encoding="utf-8")
+        with patch("office_batch_toolkit.excel_tools.MAX_MERGE_ROWS", 4):
+            res_lim = merge_excels([f_big1, f_big2], self.tmp_root / "out_lim", False, None)
+        self.assertEqual(res_lim["ok"], 0)
+        msg = res_lim["failed"][0][1]
+        self.assertIn("已累计 3 行", msg)
+        self.assertIn("本文件 2 行", msg)
+        self.assertIn("合计 5 行", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

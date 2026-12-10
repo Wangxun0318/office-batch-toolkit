@@ -42,6 +42,11 @@ def inspect_pdf(src: str | os.PathLike[str]) -> tuple[Optional[int], Optional[st
     if p.suffix.lower() != ".pdf":
         return None, "不是 PDF 文件"
     try:
+        if p.stat().st_size == 0:
+            return None, "空文件"
+    except OSError:
+        return None, "无法读取文件"
+    try:
         with open(p, "rb") as f:
             reader = PdfReader(f)
             if not _ensure_pdf_readable(reader):
@@ -172,6 +177,15 @@ def merge_pdfs(
             continue
 
         try:
+            if src_path.stat().st_size == 0:
+                logger.warn(f"跳过空文件：{fname}")
+                failed.append((fname, "空文件"))
+                emit_progress(progress_cb, idx, total, fname)
+                continue
+        except OSError:
+            pass
+
+        try:
             reader = PdfReader(str(src_path))
             if not _ensure_pdf_readable(reader):
                 logger.warn(f"跳过加密 PDF：{fname}")
@@ -281,6 +295,14 @@ def split_pdf(
         failed.append((fname, reason))
         log_file = logger.finish(0, failed)
         return make_result(0, failed, resolved_out_dir, total_pages=0, log_file=log_file)
+
+    try:
+        if src_path.stat().st_size == 0:
+            failed.append((fname, "空文件"))
+            log_file = logger.finish(0, failed)
+            return make_result(0, failed, resolved_out_dir, total_pages=0, log_file=log_file)
+    except OSError:
+        pass
 
     src_f = None
     try:

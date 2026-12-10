@@ -1502,6 +1502,7 @@ class OfficeBatchApp:
             self.rename_preview_valid = False
             self.rename_bar["start_btn"].configure(state="disabled")
             self.rename_count_var.set(f"预览发现 {len(conflicts)} 处冲突（已标红），请调整规则（如启用序号）后重新预览")
+            self.rename_bar["status_var"].set(f"预览未通过：发现 {len(conflicts)} 处冲突，请调整规则后重新预览")
             messagebox.showwarning(
                 "存在命名冲突",
                 f"预览中发现 {len(conflicts)} 处冲突或非法文件名（已在列表中标红）。\n请修改规则或开启序号后重新预览，消除红色冲突后再执行。",
@@ -1514,8 +1515,12 @@ class OfficeBatchApp:
                 self.rename_count_var.set(
                     f"预览通过：共 {len(plan)} 个文件（其中 {len(warnings)} 个在输出目录已有同名，将自动追加 _2 防覆盖）"
                 )
+                self.rename_bar["status_var"].set(
+                    f"预览通过：共 {len(plan)} 个文件（{len(warnings)} 个将自动追加 _2），可以点击「开始执行」"
+                )
             else:
                 self.rename_count_var.set(f"预览通过：共 {len(plan)} 个文件，无冲突，可以点击「开始执行」")
+                self.rename_bar["status_var"].set(f"预览通过：共 {len(plan)} 个文件，无冲突，可以点击「开始执行」")
 
     def _undo_rename_from_file(self) -> None:
         if self._is_running:
@@ -1651,6 +1656,8 @@ class OfficeBatchApp:
             textvariable=self.img_quality_var,
         )
         self.img_quality_spin.pack(side="left", padx=(0, 10))
+        self.img_quality_spin.bind("<FocusOut>", lambda _e: self._validate_quality_spin())
+        self.img_quality_spin.bind("<Return>", lambda _e: self._validate_quality_spin())
         self.img_quality_var.trace_add("write", lambda *_args: self._on_quality_var_change())
         ttk.Label(r2, textvariable=self.img_quality_desc_var, style="Hint.TLabel").pack(side="left")
 
@@ -1700,6 +1707,28 @@ class OfficeBatchApp:
                 self._update_quality_desc(q)
             finally:
                 self._syncing_quality = False
+
+    def _validate_quality_spin(self) -> None:
+        raw = self.img_quality_spin.get().strip()
+        try:
+            q = int(raw)
+        except (TypeError, ValueError):
+            messagebox.showwarning("提示", "JPG 质量请填写 60 至 95 之间的整数，已自动恢复为默认值 85。")
+            q = 85
+        else:
+            if q < 60 or q > 95:
+                clamped = max(60, min(95, q))
+                messagebox.showwarning("提示", f"JPG 质量仅支持 60 至 95 之间的整数，已自动调整为 {clamped}。")
+                q = clamped
+            else:
+                return
+        self._syncing_quality = True
+        try:
+            self.img_quality_var.set(q)
+            self.img_quality_scale.set(q)
+            self._update_quality_desc(q)
+        finally:
+            self._syncing_quality = False
 
     def _image_refresh_tree(self) -> None:
         self.image_tree.delete(*self.image_tree.get_children())
@@ -2145,15 +2174,41 @@ class OfficeBatchApp:
         dlg.geometry(f"+{max(0, rx)}+{max(0, ry)}")
 
 
+def _notify_already_running() -> None:
+    """使用原生 Win32 MessageBoxW 提示并尝试唤起已有窗口（不初始化 Tk，彻底避免 9MB 残留进程）。"""
+    msg = f"{__app_name__} 已在运行中，请勿同时打开多个窗口。"
+    if sys.platform == "win32":
+        try:
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            # 先尝试把已有主窗口置前
+            user32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+            user32.FindWindowW.restype = ctypes.wintypes.HWND
+            existing_hwnd = user32.FindWindowW(None, __app_name__)
+            if existing_hwnd:
+                user32.ShowWindow.argtypes = [ctypes.wintypes.HWND, ctypes.c_int]
+                user32.SetForegroundWindow.argtypes = [ctypes.wintypes.HWND]
+                user32.ShowWindow(existing_hwnd, 9)  # SW_RESTORE
+                user32.SetForegroundWindow(existing_hwnd)
+            user32.MessageBoxW.argtypes = [
+                ctypes.wintypes.HWND,
+                ctypes.c_wchar_p,
+                ctypes.c_wchar_p,
+                ctypes.c_uint,
+            ]
+            user32.MessageBoxW.restype = ctypes.c_int
+            user32.MessageBoxW(None, msg, "提示", 0x00000040 | 0x00040000)  # MB_ICONINFORMATION | MB_TOPMOST
+            return
+        except Exception:
+            pass
+    print(msg, file=sys.stderr)
+
+
 def main() -> None:
     _enable_high_dpi()
     mutex = _acquire_single_instance_mutex()
     if mutex is False:
-        tmp_root = tk.Tk()
-        tmp_root.withdraw()
-        messagebox.showinfo("提示", f"{__app_name__} 已在运行中，请勿同时打开多个窗口。")
-        tmp_root.destroy()
-        return
+        _notify_already_running()
+        sys.exit(0)
     try:
         root = tk.Tk()
         OfficeBatchApp(root)

@@ -910,10 +910,10 @@ class AcceptanceTestSuite(unittest.TestCase):
         # 仅权限密码（空打开密码）的 AES-128 / AES-256 均应可读
         self.assertEqual(inspect_pdf(aes128_owner), (2, None))
         self.assertEqual(inspect_pdf(aes256_owner), (3, None))
-        # 有打开密码、损坏、空文件均应被识别为不可读
+        # 有打开密码、损坏、空文件均应被识别为不可读，且 0KB 空文件单独提示“空文件”
         self.assertIsNone(inspect_pdf(aes256_user)[0])
         self.assertIsNone(inspect_pdf(broken_pdf)[0])
-        self.assertIsNone(inspect_pdf(empty_pdf)[0])
+        self.assertEqual(inspect_pdf(empty_pdf), (None, "空文件"))
 
         # 混合合并：2 个权限密码 AES 正常合入（共 5 页），3 个异常文件跳过，且 log.txt 不含原始 Traceback
         out_aes = self.tmp_root / "out_aes"
@@ -1051,6 +1051,60 @@ class AcceptanceTestSuite(unittest.TestCase):
         self.assertIn("已累计 3 行", msg)
         self.assertIn("本文件 2 行", msg)
         self.assertIn("合计 5 行", msg)
+
+    # 回归测试：流式 write_only 合并的样式、冻结窗格、来源列、CSV 数值类型、取消不落盘与 xlsx 超限
+    def test_streaming_merge_styles_cancel_and_xlsx_overflow(self) -> None:
+        x1 = self.tmp_root / "s1.xlsx"
+        wb = openpyxl.Workbook()
+        wb.active.append(["姓名", "金额"])
+        wb.active.append(["张三", 100])
+        wb.active.append(["李四", 200])
+        wb.save(x1)
+        wb.close()
+
+        c2 = self.tmp_root / "s2.csv"
+        c2.write_text("金额,姓名\n300.50,王五\n400.00,赵六\n", encoding="utf-8")
+
+        out_ok = self.tmp_root / "out_stream_ok"
+        res = merge_excels([x1, c2], out_ok, True, None)
+        self.assertEqual(res["ok"], 2)
+        self.assertEqual(res["total_rows"], 4)
+        wb_r = openpyxl.load_workbook(res["output_file"])
+        ws_r = wb_r.active
+        self.assertEqual(ws_r.freeze_panes, "A2")
+        self.assertTrue(ws_r.cell(1, 1).font.bold)
+        self.assertEqual([ws_r.cell(1, c).value for c in range(1, 4)], ["姓名", "金额", "来源文件"])
+        self.assertEqual(ws_r.cell(4, 1).value, "王五")
+        self.assertIsInstance(ws_r.cell(4, 2).value, float)
+        self.assertAlmostEqual(ws_r.cell(4, 2).value, 300.5)
+        self.assertEqual(ws_r.cell(4, 3).value, "s2.csv")
+        wb_r.close()
+
+        # 中途取消不应在目标目录留下任何合并结果 .xlsx
+        out_cancel = self.tmp_root / "out_stream_cancel"
+        ev = threading.Event()
+        ev.set()
+        res_c = merge_excels([x1, c2], out_cancel, True, None, cancel_event=ev)
+        self.assertTrue(res_c["cancelled"])
+        self.assertEqual(res_c["ok"], 0)
+        self.assertEqual(list(out_cancel.glob("*.xlsx")), [])
+
+        # xlsx 流式超限应准确汇报已累计 / 本文件 / 合计
+        x2 = self.tmp_root / "s3.xlsx"
+        wb2 = openpyxl.Workbook()
+        wb2.active.append(["姓名", "金额"])
+        wb2.active.append(["A", 1])
+        wb2.active.append(["B", 2])
+        wb2.active.append(["C", 3])
+        wb2.save(x2)
+        wb2.close()
+        with patch("office_batch_toolkit.excel_tools.MAX_MERGE_ROWS", 4):
+            res_ov = merge_excels([x1, x2], self.tmp_root / "out_stream_ov", False, None)
+        self.assertEqual(res_ov["ok"], 0)
+        ov_msg = res_ov["failed"][0][1]
+        self.assertIn("已累计 2 行", ov_msg)
+        self.assertIn("本文件 3 行", ov_msg)
+        self.assertIn("合计 5 行", ov_msg)
 
 
 if __name__ == "__main__":

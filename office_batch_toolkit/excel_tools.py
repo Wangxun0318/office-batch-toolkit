@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import csv
+import ctypes
+import gc
 import hashlib
 import os
 import re
+import sys
 from collections import OrderedDict
 from copy import copy
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Iterator, Optional
 
 import openpyxl
+from openpyxl.cell import WriteOnlyCell
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
@@ -122,8 +126,20 @@ def _is_row_empty(row: list[Any]) -> bool:
     return all(v is None or str(v).strip() == "" for v in row)
 
 
-def _read_csv_rows(src: Path, logger: Optional[TaskLogger] = None) -> list[list[Any]]:
-    """读取 CSV：优先 UTF-8（含 BOM），失败时依次回退 UTF-16 / GBK / GB18030，并自动嗅探分隔符。"""
+def _trim_process_memory() -> None:
+    """触发垃圾回收，并在 Windows 下请求系统立即裁剪工作集以尽快归还大任务内存。"""
+    gc.collect()
+    if sys.platform == "win32":
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            handle = kernel32.GetCurrentProcess()
+            kernel32.SetProcessWorkingSetSize(handle, ctypes.c_size_t(-1), ctypes.c_size_t(-1))
+        except Exception:
+            pass
+
+
+def _detect_csv_encoding_and_delimiter(src: Path, logger: Optional[TaskLogger] = None) -> tuple[str, str]:
+    """探测 CSV 文件的编码与分隔符（只读前 4KB 样本，流式验证整文件编码，不将行存入内存）。"""
     encodings = [("utf-8-sig", False), ("utf-16", True), ("gbk", True), ("gb18030", True)]
     last_err: Optional[Exception] = None
     for enc, is_fallback in encodings:
@@ -131,28 +147,101 @@ def _read_csv_rows(src: Path, logger: Optional[TaskLogger] = None) -> list[list[
             with open(src, "r", encoding=enc, newline="") as f:
                 sample = f.read(4096)
                 if "\x00" in sample and enc != "utf-16":
-                    # 含 NUL 字节说明可能是 UTF-16 文件，换编码重试
                     raise UnicodeDecodeError(enc, b"", 0, 1, "unexpected NUL byte")
-                f.seek(0)
-                delimiter = ","
-                if sample.strip():
-                    try:
-                        dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
-                        if dialect.delimiter in (",", ";", "\t"):
-                            delimiter = dialect.delimiter
-                    except csv.Error:
-                        delimiter = ","
-                rows = [list(r) for r in csv.reader(f, delimiter=delimiter)]
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+            delimiter = ","
+            if sample.strip():
+                try:
+                    dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
+                    if dialect.delimiter in (",", ";", "\t"):
+                        delimiter = dialect.delimiter
+                except csv.Error:
+                    delimiter = ","
             if is_fallback and logger is not None:
                 logger.info(f"CSV 文件「{src.name}」UTF-8 解码失败，已自动回退使用 {enc.upper()} 读取。")
             if delimiter != "," and logger is not None:
                 delim_label = "制表符(Tab)" if delimiter == "\t" else f"「{delimiter}」"
                 logger.info(f"CSV 文件「{src.name}」已自动识别分隔符：{delim_label}。")
-            return rows
+            return enc, delimiter
         except (UnicodeDecodeError, UnicodeError) as exc:
             last_err = exc
             continue
     raise ValueError(f"无法识别 CSV 文件编码（已尝试 UTF-8 / UTF-16 / GBK）：{src.name}") from last_err
+
+
+def _iter_csv_rows(src: Path, enc: str, delimiter: str) -> Iterator[list[str]]:
+    """流式逐行迭代 CSV 行，不将整文件载入内存。"""
+    with open(src, "r", encoding=enc, newline="") as f:
+        for row in csv.reader(f, delimiter=delimiter):
+            yield row
+
+
+def _infer_csv_col_types_streaming(
+    src: Path,
+    enc: str,
+    delimiter: str,
+    base_header: list[str],
+    col_order: Optional[list[int]],
+    logger: Optional[TaskLogger] = None,
+) -> tuple[dict[int, str], int]:
+    """流式扫描 CSV 数据区（不存行），同时返回 (可安全转数值的列类型映射, 非空数据行数)。"""
+    col_count = len(base_header)
+    eligible = [not any(kw in h for kw in _CSV_TEXT_HEADER_KEYWORDS) for h in base_header]
+    has_non_empty = [False] * col_count
+    has_float = [False] * col_count
+    row_count = 0
+
+    row_iter = _iter_csv_rows(src, enc, delimiter)
+    next(row_iter, None)  # 跳过表头行
+    for raw_r in row_iter:
+        if col_order is not None:
+            row_slice = [raw_r[c_idx] if c_idx < len(raw_r) else None for c_idx in col_order]
+        else:
+            row_slice = list(raw_r[:col_count])
+            if len(row_slice) < col_count:
+                row_slice.extend([None] * (col_count - len(row_slice)))
+        if _is_row_empty(row_slice):
+            continue
+        row_count += 1
+        for c_idx in range(col_count):
+            if not eligible[c_idx]:
+                continue
+            val = row_slice[c_idx]
+            if val is None:
+                continue
+            s = val.strip() if isinstance(val, str) else ""
+            if s == "":
+                continue
+            has_non_empty[c_idx] = True
+            digits_only = s.lstrip("-").replace(".", "")
+            if len(digits_only) > 15:
+                eligible[c_idx] = False
+                continue
+            if _CSV_INT_RE.match(s):
+                continue
+            if _CSV_FLOAT_RE.match(s):
+                has_float[c_idx] = True
+                continue
+            eligible[c_idx] = False
+
+    col_types: dict[int, str] = {}
+    for c_idx in range(col_count):
+        if eligible[c_idx] and has_non_empty[c_idx]:
+            col_types[c_idx] = "float" if has_float[c_idx] else "int"
+
+    if col_types and logger is not None:
+        inferred_names = [base_header[i] or f"第{i + 1}列" for i in sorted(col_types)]
+        logger.info(f"CSV 数值列已按数值类型写入：{', '.join(inferred_names)}")
+    return col_types, row_count
+
+
+def _read_csv_rows(src: Path, logger: Optional[TaskLogger] = None) -> list[list[Any]]:
+    """读取 CSV：优先 UTF-8（含 BOM），失败时依次回退 UTF-16 / GBK / GB18030，并自动嗅探分隔符。"""
+    enc, delimiter = _detect_csv_encoding_and_delimiter(src, logger=logger)
+    return list(_iter_csv_rows(src, enc, delimiter))
 
 
 def _read_xls_sheets(src: Path) -> list[str]:
@@ -598,6 +687,7 @@ def split_excel(
         emit_progress(progress_cb, idx, total_groups, out_name)
 
     log_file = logger.finish(ok_count, failed, cancelled=cancelled)
+    _trim_process_memory()
     return make_result(
         ok=ok_count,
         failed=failed,
@@ -609,6 +699,23 @@ def split_excel(
     )
 
 
+def _make_write_only_header_cells(ws: Any, headers: list[str]) -> list[WriteOnlyCell]:
+    bold_font = Font(bold=True)
+    header_fill = PatternFill(start_color="E8F1EE", end_color="E8F1EE", fill_type="solid")
+    thin = Side(border_style="thin", color="CCCCCC")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    align = Alignment(vertical="center")
+    cells: list[WriteOnlyCell] = []
+    for h in headers:
+        cell = WriteOnlyCell(ws, value=h)
+        cell.font = bold_font
+        cell.fill = header_fill
+        cell.border = border
+        cell.alignment = align
+        cells.append(cell)
+    return cells
+
+
 def merge_excels(
     src_list: Iterable[str | os.PathLike[str]],
     out_dir: Optional[str | os.PathLike[str]],
@@ -617,7 +724,7 @@ def merge_excels(
     *,
     cancel_event: Any = None,
 ) -> dict[str, Any]:
-    """F-02：多个同表头 Excel / CSV 纵向合并为一张总表。
+    """F-02：多个同表头 Excel / CSV 流式纵向合并为一张总表（低内存 write_only 模式）。
 
     参数签名严格兼容需求文档第 6 节：
     merge_excels(src_list, out_dir, add_source_col, progress_cb) -> dict
@@ -637,135 +744,275 @@ def merge_excels(
 
     total = len(src_paths)
     base_header: Optional[list[str]] = None
-    merged_rows: list[list[Any]] = []
+    out_wb: Optional[openpyxl.Workbook] = None
+    out_ws: Any = None
+    total_rows = 0
     empty_files: list[str] = []
     ok_files = 0
     cancelled = False
 
-    for idx, src_path in enumerate(src_paths, start=1):
-        fname = src_path.name or str(src_path)
-        if is_cancelled(cancel_event):
-            cancelled = True
-            logger.warn(f"用户取消了合并任务，已读取 {ok_files}/{total} 个文件。")
-            break
+    def _init_output_workbook(header_cols: list[str]) -> None:
+        nonlocal out_wb, out_ws
+        out_header = list(header_cols) + (["来源文件"] if add_source_col else [])
+        out_wb = openpyxl.Workbook(write_only=True)
+        out_ws = out_wb.create_sheet(title="合并结果")
+        out_ws.freeze_panes = "A2"
+        _auto_fit_columns(out_ws, len(out_header))
+        out_ws.append(_make_write_only_header_cells(out_ws, out_header))
 
-        emit_progress(progress_cb, idx - 1, total, fname)
+    def _abort_output_workbook() -> None:
+        nonlocal out_wb, out_ws
+        if out_ws is not None:
+            try:
+                out_ws.close()
+            except Exception:
+                pass
+            out_ws = None
+        if out_wb is not None:
+            try:
+                out_wb.close()
+            except Exception:
+                pass
+            out_wb = None
 
-        if not src_path.exists() or not src_path.is_file():
-            reason = "文件不存在或已被移动"
-            logger.warn(f"跳过 {fname}：{reason}")
-            failed.append((fname, reason))
-            emit_progress(progress_cb, idx, total, fname)
-            continue
+    try:
+        for idx, src_path in enumerate(src_paths, start=1):
+            fname = src_path.name or str(src_path)
+            if is_cancelled(cancel_event):
+                cancelled = True
+                logger.warn(f"用户取消了合并任务，已读取 {ok_files}/{total} 个文件。")
+                break
 
-        ext = src_path.suffix.lower()
-        if ext == ".xlsm":
-            reason = "不支持带宏的 .xlsm 文件，请另存为 .xlsx 后重试"
-            logger.warn(f"跳过 {fname}：{reason}")
-            failed.append((fname, reason))
-            emit_progress(progress_cb, idx, total, fname)
-            continue
-        if ext not in SUPPORTED_MERGE_EXTS:
-            reason = f"不支持的文件格式（{ext or '无扩展名'}）"
-            logger.warn(f"跳过 {fname}：{reason}")
-            failed.append((fname, reason))
-            emit_progress(progress_cb, idx, total, fname)
-            continue
+            emit_progress(progress_cb, idx - 1, total, fname)
 
-        try:
-            if ext == ".csv":
-                rows = _read_csv_rows(src_path, logger=logger)
-            elif ext == ".xls":
-                _, rows = _read_xls_rows(src_path, None)
-            else:
-                wb = openpyxl.load_workbook(str(src_path), read_only=True, data_only=True)
-                try:
-                    ws = wb[wb.sheetnames[0]]
-                    rows = [list(r) for r in ws.iter_rows(values_only=True)]
-                finally:
-                    wb.close()
-        except PermissionError as exc:
-            reason = "文件正被 Excel 或其他程序占用，请先关闭后重试"
-            logger.error(f"跳过 {fname}：{reason}", exc)
-            failed.append((fname, reason))
-            emit_progress(progress_cb, idx, total, fname)
-            continue
-        except Exception as exc:
-            reason = f"文件读取失败或已损坏：{exc}"
-            logger.error(f"跳过 {fname}：{reason}", exc)
-            failed.append((fname, reason))
-            emit_progress(progress_cb, idx, total, fname)
-            continue
-
-        if not rows:
-            reason = "文件为空，未找到表头"
-            logger.warn(f"跳过 {fname}：{reason}")
-            failed.append((fname, reason))
-            emit_progress(progress_cb, idx, total, fname)
-            continue
-
-        cur_header = _normalize_header(rows[0])
-        if not cur_header:
-            reason = "首行表头为空，无法合并"
-            logger.warn(f"跳过 {fname}：{reason}")
-            failed.append((fname, reason))
-            emit_progress(progress_cb, idx, total, fname)
-            continue
-
-        col_order: Optional[list[int]] = None
-        if base_header is None:
-            base_header = cur_header
-            logger.info(f"基准表头（来自 {fname}）：{base_header}")
-        elif cur_header != base_header:
-            # 列名集合完全一致且无重复列名时，按列名自动对齐列顺序
-            if (
-                len(cur_header) == len(base_header)
-                and len(set(cur_header)) == len(cur_header)
-                and set(cur_header) == set(base_header)
-            ):
-                col_index_map = {name: i for i, name in enumerate(cur_header)}
-                col_order = [col_index_map[name] for name in base_header]
-                logger.info(f"文件 {fname} 列顺序与基准不同，已按列名自动对齐合并。")
-            else:
-                reason = _describe_header_diff(base_header, cur_header)
+            if not src_path.exists() or not src_path.is_file():
+                reason = "文件不存在或已被移动"
                 logger.warn(f"跳过 {fname}：{reason}")
                 failed.append((fname, reason))
                 emit_progress(progress_cb, idx, total, fname)
                 continue
 
-        col_count = len(base_header)
-        raw_data_rows: list[list[Any]] = []
-        for raw_r in rows[1:]:
-            if col_order is not None:
-                row_slice = [raw_r[c_idx] if c_idx < len(raw_r) else None for c_idx in col_order]
-            else:
-                row_slice = list(raw_r[:col_count])
-                if len(row_slice) < col_count:
-                    row_slice.extend([None] * (col_count - len(row_slice)))
-            if _is_row_empty(row_slice):
+            ext = src_path.suffix.lower()
+            if ext == ".xlsm":
+                reason = "不支持带宏的 .xlsm 文件，请另存为 .xlsx 后重试"
+                logger.warn(f"跳过 {fname}：{reason}")
+                failed.append((fname, reason))
+                emit_progress(progress_cb, idx, total, fname)
                 continue
-            raw_data_rows.append(row_slice)
+            if ext not in SUPPORTED_MERGE_EXTS:
+                reason = f"不支持的文件格式（{ext or '无扩展名'}）"
+                logger.warn(f"跳过 {fname}：{reason}")
+                failed.append((fname, reason))
+                emit_progress(progress_cb, idx, total, fname)
+                continue
 
-        if ext == ".csv" and raw_data_rows:
-            raw_data_rows = _infer_csv_numeric_columns(base_header, raw_data_rows, logger=logger)
+            csv_enc = ""
+            csv_delim = ","
+            xls_rows: Optional[list[list[Any]]] = None
+            xlsx_wb: Optional[openpyxl.Workbook] = None
+            xlsx_iter: Optional[Iterator[tuple[Any, ...]]] = None
 
-        file_rows: list[list[Any]] = []
-        for row_slice in raw_data_rows:
-            if add_source_col:
-                row_slice = list(row_slice) + [fname]
-            file_rows.append(row_slice)
+            try:
+                if ext == ".csv":
+                    csv_enc, csv_delim = _detect_csv_encoding_and_delimiter(src_path, logger=logger)
+                    first_row = next(_iter_csv_rows(src_path, csv_enc, csv_delim), None)
+                elif ext == ".xls":
+                    _, xls_rows = _read_xls_rows(src_path, None)
+                    first_row = xls_rows[0] if xls_rows else None
+                else:
+                    xlsx_wb = openpyxl.load_workbook(str(src_path), read_only=True, data_only=True)
+                    ws = xlsx_wb[xlsx_wb.sheetnames[0]]
+                    xlsx_iter = iter(ws.iter_rows(values_only=True))
+                    first_row = next(xlsx_iter, None)
+            except PermissionError as exc:
+                if xlsx_wb is not None:
+                    xlsx_wb.close()
+                reason = "文件正被 Excel 或其他程序占用，请先关闭后重试"
+                logger.error(f"跳过 {fname}：{reason}", exc)
+                failed.append((fname, reason))
+                emit_progress(progress_cb, idx, total, fname)
+                continue
+            except Exception as exc:
+                if xlsx_wb is not None:
+                    xlsx_wb.close()
+                reason = f"文件读取失败或已损坏：{exc}"
+                logger.error(f"跳过 {fname}：{reason}", exc)
+                failed.append((fname, reason))
+                emit_progress(progress_cb, idx, total, fname)
+                continue
 
-        if len(merged_rows) + len(file_rows) > MAX_MERGE_ROWS:
-            cur_total = len(merged_rows)
-            add_cnt = len(file_rows)
-            sum_cnt = cur_total + add_cnt
-            reason = (
-                f"已累计 {cur_total:,} 行，本文件 {add_cnt:,} 行，合计 {sum_cnt:,} 行，"
-                f"超过单次合并 {MAX_MERGE_ROWS:,} 行上限，请分批处理"
-            )
-            logger.error(reason)
-            failed.append((fname, reason))
-            log_file = logger.finish(0, failed, cancelled=cancelled)
+            if first_row is None:
+                if xlsx_wb is not None:
+                    xlsx_wb.close()
+                reason = "文件为空，未找到表头"
+                logger.warn(f"跳过 {fname}：{reason}")
+                failed.append((fname, reason))
+                emit_progress(progress_cb, idx, total, fname)
+                continue
+
+            cur_header = _normalize_header(list(first_row))
+            if not cur_header:
+                if xlsx_wb is not None:
+                    xlsx_wb.close()
+                reason = "首行表头为空，无法合并"
+                logger.warn(f"跳过 {fname}：{reason}")
+                failed.append((fname, reason))
+                emit_progress(progress_cb, idx, total, fname)
+                continue
+
+            col_order: Optional[list[int]] = None
+            if base_header is None:
+                base_header = cur_header
+                logger.info(f"基准表头（来自 {fname}）：{base_header}")
+                _init_output_workbook(base_header)
+            elif cur_header != base_header:
+                if (
+                    len(cur_header) == len(base_header)
+                    and len(set(cur_header)) == len(cur_header)
+                    and set(cur_header) == set(base_header)
+                ):
+                    col_index_map = {name: i for i, name in enumerate(cur_header)}
+                    col_order = [col_index_map[name] for name in base_header]
+                    logger.info(f"文件 {fname} 列顺序与基准不同，已按列名自动对齐合并。")
+                else:
+                    if xlsx_wb is not None:
+                        xlsx_wb.close()
+                    reason = _describe_header_diff(base_header, cur_header)
+                    logger.warn(f"跳过 {fname}：{reason}")
+                    failed.append((fname, reason))
+                    emit_progress(progress_cb, idx, total, fname)
+                    continue
+
+            col_count = len(base_header)
+            cur_file_rows = 0
+            limit_exceeded = False
+            overflow_total_in_file = 0
+
+            try:
+                if ext == ".csv":
+                    col_types, csv_row_cnt = _infer_csv_col_types_streaming(
+                        src_path, csv_enc, csv_delim, base_header, col_order, logger=logger
+                    )
+                    if total_rows + csv_row_cnt > MAX_MERGE_ROWS:
+                        limit_exceeded = True
+                        overflow_total_in_file = csv_row_cnt
+                    else:
+                        row_iter = _iter_csv_rows(src_path, csv_enc, csv_delim)
+                        next(row_iter, None)  # 跳过表头
+                        for raw_r in row_iter:
+                            if cur_file_rows % 2000 == 0 and is_cancelled(cancel_event):
+                                cancelled = True
+                                break
+                            if col_order is not None:
+                                row_slice: list[Any] = [raw_r[c_i] if c_i < len(raw_r) else None for c_i in col_order]
+                            else:
+                                row_slice = list(raw_r[:col_count])
+                                if len(row_slice) < col_count:
+                                    row_slice.extend([None] * (col_count - len(row_slice)))
+                            if _is_row_empty(row_slice):
+                                continue
+                            for c_i, kind in col_types.items():
+                                v = row_slice[c_i]
+                                if isinstance(v, str) and v.strip() != "":
+                                    s = v.strip()
+                                    row_slice[c_i] = float(s) if kind == "float" else int(s)
+                            if add_source_col:
+                                row_slice.append(fname)
+                            out_ws.append(row_slice)
+                            cur_file_rows += 1
+                elif ext == ".xls":
+                    assert xls_rows is not None
+                    for raw_r in xls_rows[1:]:
+                        if cur_file_rows % 2000 == 0 and is_cancelled(cancel_event):
+                            cancelled = True
+                            break
+                        if col_order is not None:
+                            row_slice = [raw_r[c_i] if c_i < len(raw_r) else None for c_i in col_order]
+                        else:
+                            row_slice = list(raw_r[:col_count])
+                            if len(row_slice) < col_count:
+                                row_slice.extend([None] * (col_count - len(row_slice)))
+                        if _is_row_empty(row_slice):
+                            continue
+                        if total_rows + cur_file_rows + 1 > MAX_MERGE_ROWS:
+                            limit_exceeded = True
+                            rest_cnt = cur_file_rows + 1
+                            for rem_r in xls_rows[1 + cur_file_rows + 1 :]:
+                                if not _is_row_empty(rem_r[:col_count]):
+                                    rest_cnt += 1
+                            overflow_total_in_file = rest_cnt
+                            break
+                        if add_source_col:
+                            row_slice.append(fname)
+                        out_ws.append(row_slice)
+                        cur_file_rows += 1
+                else:
+                    assert xlsx_iter is not None
+                    for raw_r in xlsx_iter:
+                        if cur_file_rows % 2000 == 0 and is_cancelled(cancel_event):
+                            cancelled = True
+                            break
+                        if col_order is not None:
+                            row_slice = [raw_r[c_i] if c_i < len(raw_r) else None for c_i in col_order]
+                        else:
+                            row_slice = list(raw_r[:col_count])
+                            if len(row_slice) < col_count:
+                                row_slice.extend([None] * (col_count - len(row_slice)))
+                        if _is_row_empty(row_slice):
+                            continue
+                        if total_rows + cur_file_rows + 1 > MAX_MERGE_ROWS:
+                            limit_exceeded = True
+                            rest_cnt = cur_file_rows + 1
+                            for rem_r in xlsx_iter:
+                                if not _is_row_empty(rem_r[:col_count]):
+                                    rest_cnt += 1
+                            overflow_total_in_file = rest_cnt
+                            break
+                        if add_source_col:
+                            row_slice.append(fname)
+                        out_ws.append(row_slice)
+                        cur_file_rows += 1
+            finally:
+                if xlsx_wb is not None:
+                    xlsx_wb.close()
+                xls_rows = None
+
+            if cancelled:
+                logger.warn(f"用户在读取 {fname} 时取消了合并任务。")
+                break
+
+            if limit_exceeded:
+                sum_cnt = total_rows + overflow_total_in_file
+                reason = (
+                    f"已累计 {total_rows:,} 行，本文件 {overflow_total_in_file:,} 行，合计 {sum_cnt:,} 行，"
+                    f"超过单次合并 {MAX_MERGE_ROWS:,} 行上限，请分批处理"
+                )
+                logger.error(reason)
+                failed.append((fname, reason))
+                _abort_output_workbook()
+                log_file = logger.finish(0, failed, cancelled=cancelled)
+                _trim_process_memory()
+                return make_result(
+                    0,
+                    failed,
+                    resolved_out_dir,
+                    total_rows=0,
+                    empty_files=empty_files,
+                    cancelled=cancelled,
+                    log_file=log_file,
+                )
+
+            if cur_file_rows == 0:
+                empty_files.append(fname)
+            total_rows += cur_file_rows
+            ok_files += 1
+            logger.info(f"已读取 {fname}：{cur_file_rows} 行数据")
+            emit_progress(progress_cb, idx, total, fname)
+
+        if cancelled or ok_files == 0 or base_header is None or out_wb is None:
+            _abort_output_workbook()
+            log_file = logger.finish(0, failed, cancelled=cancelled, cancel_note="未生成残缺合并文件")
+            _trim_process_memory()
             return make_result(
                 0,
                 failed,
@@ -776,72 +1023,35 @@ def merge_excels(
                 log_file=log_file,
             )
 
-        if not file_rows:
-            empty_files.append(fname)
-        merged_rows.extend(file_rows)
-        ok_files += 1
-        logger.info(f"已读取 {fname}：{len(file_rows)} 行数据")
-        emit_progress(progress_cb, idx, total, fname)
+        desired_name = f"合并结果_{make_timestamp()}.xlsx"
+        target_path, _ = resolve_unique_path(Path(resolved_out_dir) / desired_name, logger=logger)
 
-    if cancelled or ok_files == 0 or base_header is None:
-        log_file = logger.finish(0, failed, cancelled=cancelled, cancel_note="未生成残缺合并文件")
-        return make_result(
-            0,
-            failed,
-            resolved_out_dir,
-            total_rows=0,
-            cancelled=cancelled,
-            log_file=log_file,
-        )
-
-    out_header = list(base_header) + (["来源文件"] if add_source_col else [])
-    desired_name = f"合并结果_{make_timestamp()}.xlsx"
-    target_path, _ = resolve_unique_path(Path(resolved_out_dir) / desired_name, logger=logger)
-
-    try:
-        out_wb = openpyxl.Workbook()
-        out_ws = out_wb.active
-        out_ws.title = "合并结果"
-
-        out_ws.append(out_header)
-        _apply_default_header_style(out_ws, 1, len(out_header))
-        out_ws.freeze_panes = "A2"
-
-        for row_i, row in enumerate(merged_rows, start=1):
-            if row_i % 1000 == 0 and is_cancelled(cancel_event):
-                cancelled = True
-                logger.warn(f"用户在写入合并表时取消任务，已中止保存。")
-                out_wb.close()
-                log_file = logger.finish(0, failed, cancelled=True)
-                return make_result(
-                    0,
-                    failed,
-                    resolved_out_dir,
-                    total_rows=0,
-                    cancelled=True,
-                    log_file=log_file,
-                )
-            out_ws.append(row)
-
-        _auto_fit_columns(out_ws, len(out_header))
-        out_wb.save(target_path)
-        out_wb.close()
-        empty_note = f"（其中 {len(empty_files)} 个文件 0 行数据：{', '.join(empty_files)}）" if empty_files else ""
-        logger.info(f"合并完成，输出文件：{target_path}，共合并 {ok_files} 个文件、{len(merged_rows):,} 行数据{empty_note}。")
-    except Exception as exc:
-        reason = f"保存合并结果失败：{exc}"
-        logger.error(reason, exc)
-        failed.append((Path(target_path).name, reason))
-        log_file = logger.finish(0, failed, cancelled=cancelled)
-        return make_result(
-            0,
-            failed,
-            resolved_out_dir,
-            total_rows=0,
-            empty_files=empty_files,
-            cancelled=cancelled,
-            log_file=log_file,
-        )
+        try:
+            out_wb.save(target_path)
+            out_wb.close()
+            out_wb = None
+            out_ws = None
+            empty_note = f"（其中 {len(empty_files)} 个文件 0 行数据：{', '.join(empty_files)}）" if empty_files else ""
+            logger.info(f"合并完成，输出文件：{target_path}，共合并 {ok_files} 个文件、{total_rows:,} 行数据{empty_note}。")
+        except Exception as exc:
+            _abort_output_workbook()
+            reason = f"保存合并结果失败：{exc}"
+            logger.error(reason, exc)
+            failed.append((Path(target_path).name, reason))
+            log_file = logger.finish(0, failed, cancelled=cancelled)
+            _trim_process_memory()
+            return make_result(
+                0,
+                failed,
+                resolved_out_dir,
+                total_rows=0,
+                empty_files=empty_files,
+                cancelled=cancelled,
+                log_file=log_file,
+            )
+    finally:
+        _abort_output_workbook()
+        _trim_process_memory()
 
     log_file = logger.finish(ok_files, failed, cancelled=cancelled)
     return make_result(
@@ -849,7 +1059,7 @@ def merge_excels(
         failed=failed,
         out_dir=resolved_out_dir,
         output_file=target_path,
-        total_rows=len(merged_rows),
+        total_rows=total_rows,
         empty_files=empty_files,
         cancelled=cancelled,
         log_file=log_file,

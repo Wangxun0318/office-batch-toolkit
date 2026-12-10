@@ -57,9 +57,16 @@ jobs:
           }
           $exeMB = [math]::Round((Get-Item $exePath).Length / 1MB, 2)
           $zipMB = [math]::Round((Get-Item $zipPath).Length / 1MB, 2)
+          $verInfo = (Get-Item $exePath).VersionInfo
+          $expectedVer = (python -c "import office_batch_toolkit; print(office_batch_toolkit.__version__)").Trim()
+          if ($verInfo.ProductVersion -ne $expectedVer) {
+            Write-Error "EXE ProductVersion ($($verInfo.ProductVersion)) does not match __version__ ($expectedVer)"
+            exit 1
+          }
           $exeHash = (Get-Content $exeHashFile -Raw).Trim()
           $zipHash = (Get-Content $zipHashFile -Raw).Trim()
           "### Release Package Checksums" >> $env:GITHUB_STEP_SUMMARY
+          "- **Version**: ``$($verInfo.ProductVersion)`` (FileVersion: ``$($verInfo.FileVersion)``)" >> $env:GITHUB_STEP_SUMMARY
           "- **ZIP Package**: ``OfficeBatchToolkit.zip`` ($zipMB MB, contains ``OfficeBatchToolkit.exe`` + ``办公批量小工具箱_使用说明.pdf``)" >> $env:GITHUB_STEP_SUMMARY
           "- **ZIP SHA-256**: ``$zipHash``" >> $env:GITHUB_STEP_SUMMARY
           "- **EXE Size**: $exeMB MB" >> $env:GITHUB_STEP_SUMMARY

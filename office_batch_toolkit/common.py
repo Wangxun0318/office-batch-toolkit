@@ -103,8 +103,16 @@ def sanitize_filename_part(text: Any, empty_fallback: str = "空白", max_len: i
     return s
 
 
-def has_illegal_filename_chars(filename: str) -> bool:
-    """判断单个文件名（不含路径）是否包含非法字符或为 Windows 保留名。"""
+def is_reserved_filename(filename: str) -> bool:
+    """判断单个文件名（不含路径）是否命中 Windows 系统保留名（CON/PRN/AUX/NUL/COM1–9/LPT1–9）。"""
+    if not filename or not filename.strip():
+        return False
+    base_before_dot = filename.strip().split(".")[0].strip().upper()
+    return base_before_dot in _RESERVED_NAMES
+
+
+def has_illegal_chars_only(filename: str) -> bool:
+    """判断单个文件名是否为空、为 . / ..、包含 Windows 非法字符或以点/空格结尾（不含保留名判断）。"""
     if not filename or not filename.strip():
         return True
     stripped = filename.strip()
@@ -114,10 +122,12 @@ def has_illegal_filename_chars(filename: str) -> bool:
         return True
     if filename.endswith(".") or filename.endswith(" "):
         return True
-    base_before_dot = stripped.split(".")[0].strip().upper()
-    if base_before_dot in _RESERVED_NAMES:
-        return True
     return False
+
+
+def has_illegal_filename_chars(filename: str) -> bool:
+    """判断单个文件名（不含路径）是否包含非法字符或为 Windows 保留名。"""
+    return has_illegal_chars_only(filename) or is_reserved_filename(filename)
 
 
 def resolve_unique_path(
@@ -250,12 +260,19 @@ class TaskLogger:
     def warn(self, message: str) -> None:
         self._append("WARN", message)
 
-    def error(self, message: str, exc: Optional[BaseException] = None) -> None:
+    def error(
+        self,
+        message: str,
+        exc: Optional[BaseException] = None,
+        *,
+        include_traceback: bool = False,
+    ) -> None:
         self._append("ERROR", message)
-        if exc is not None:
+        if include_traceback and exc is not None:
             tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).strip()
             if tb:
-                self._write_line(tb)
+                for line in tb.splitlines():
+                    self._append("TRACE", line)
 
     def finish(
         self,

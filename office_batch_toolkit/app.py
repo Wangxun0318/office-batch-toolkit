@@ -41,6 +41,7 @@ from office_batch_toolkit.file_tools import (
     apply_rename,
     find_rename_conflicts,
     find_rename_warnings,
+    inspect_image_limits,
     plan_rename,
     recover_crashed_renames,
     resize_images,
@@ -50,7 +51,10 @@ from office_batch_toolkit.pdf_tools import inspect_pdf, merge_pdfs, split_pdf
 
 # Windows 原生文件拖拽常量
 WM_DROPFILES = 0x0233
+WM_COPYGLOBALDATA = 0x0049
 GWLP_WNDPROC = -4
+GA_ROOT = 2
+MSGFLT_ALLOW = 1
 
 
 def _resource_path(relative_path: str) -> Path:
@@ -82,14 +86,15 @@ def _enable_high_dpi() -> None:
 
 
 class _WindowsDropHook:
-    """零依赖 Windows 原生拖入文件支持（通过 WM_DROPFILES 钩子）。"""
+    """零依赖 Windows 原生拖入文件支持（通过 WM_DROPFILES 钩子，线程/重入安全）。"""
 
-    def __init__(self, root: tk.Tk, on_drop: Callable[[list[str]], None]) -> None:
+    def __init__(self, root: tk.Tk, msg_queue: "queue.Queue[tuple[str, Any]]") -> None:
         self._root = root
-        self._on_drop = on_drop
+        self._msg_queue = msg_queue
         self._orig_wndproc = None
         self._new_wndproc = None
         self._set_wnd_proc = None
+        self._shell32 = None
         self._hwnd = 0
 
     def install(self) -> None:
@@ -97,19 +102,26 @@ class _WindowsDropHook:
             return
         try:
             self._root.update_idletasks()
-            hwnd = ctypes.windll.user32.GetParent(self._root.winfo_id())
-            if not hwnd:
-                hwnd = self._root.winfo_id()
-            self._hwnd = hwnd
-
-            shell32 = ctypes.windll.shell32
-            user32 = ctypes.windll.user32
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+            self._shell32 = shell32
 
             is_64 = ctypes.sizeof(ctypes.c_void_p) == 8
             LRESULT = ctypes.c_longlong if is_64 else ctypes.c_long
             WPARAM = ctypes.c_ulonglong if is_64 else ctypes.c_uint
             LPARAM = ctypes.c_longlong if is_64 else ctypes.c_long
             WNDPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.wintypes.HWND, ctypes.c_uint, WPARAM, LPARAM)
+
+            # 使用 GetAncestor(GA_ROOT) 获取真正的 64 位顶层窗口句柄，避免 GetParent 32 位截断
+            get_ancestor = user32.GetAncestor
+            get_ancestor.argtypes = [ctypes.wintypes.HWND, ctypes.c_uint]
+            get_ancestor.restype = ctypes.wintypes.HWND
+
+            raw_id = self._root.winfo_id()
+            hwnd = get_ancestor(raw_id, GA_ROOT) or raw_id
+            if not hwnd:
+                return
+            self._hwnd = int(hwnd)
 
             get_wnd_proc = user32.GetWindowLongPtrW if is_64 else user32.GetWindowLongW
             set_wnd_proc = user32.SetWindowLongPtrW if is_64 else user32.SetWindowLongW
@@ -128,43 +140,70 @@ class _WindowsDropHook:
                 LPARAM,
             ]
 
+            shell32.DragAcceptFiles.argtypes = [ctypes.wintypes.HWND, ctypes.wintypes.BOOL]
+            shell32.DragAcceptFiles.restype = None
             shell32.DragQueryFileW.argtypes = [
                 ctypes.c_void_p,
                 ctypes.c_uint,
-                ctypes.c_wchar_p,
+                ctypes.c_void_p,
                 ctypes.c_uint,
             ]
             shell32.DragQueryFileW.restype = ctypes.c_uint
             shell32.DragFinish.argtypes = [ctypes.c_void_p]
+            shell32.DragFinish.restype = None
 
-            orig_proc = get_wnd_proc(hwnd, GWLP_WNDPROC)
+            # 允许低/同权限资源管理器向本窗口发送拖拽消息（UIPI 兼容）
+            try:
+                change_filter = user32.ChangeWindowMessageFilterEx
+                change_filter.argtypes = [
+                    ctypes.wintypes.HWND,
+                    ctypes.c_uint,
+                    ctypes.wintypes.DWORD,
+                    ctypes.c_void_p,
+                ]
+                change_filter.restype = ctypes.wintypes.BOOL
+                change_filter(self._hwnd, WM_DROPFILES, MSGFLT_ALLOW, None)
+                change_filter(self._hwnd, WM_COPYGLOBALDATA, MSGFLT_ALLOW, None)
+            except Exception:
+                pass
+
+            orig_proc = get_wnd_proc(self._hwnd, GWLP_WNDPROC)
             if not orig_proc:
                 self._hwnd = 0
                 return
             self._orig_wndproc = orig_proc
             self._set_wnd_proc = set_wnd_proc
 
-            shell32.DragAcceptFiles(hwnd, True)
+            shell32.DragAcceptFiles(self._hwnd, True)
 
             def _wndproc(h: int, msg: int, wparam: int, lparam: int) -> int:
                 if msg == WM_DROPFILES:
                     hdrop = ctypes.c_void_p(wparam)
-                    count = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
                     dropped: list[str] = []
-                    for i in range(count):
-                        length = shell32.DragQueryFileW(hdrop, i, None, 0)
-                        buf = ctypes.create_unicode_buffer(length + 1)
-                        shell32.DragQueryFileW(hdrop, i, buf, length + 1)
-                        if buf.value:
-                            dropped.append(buf.value)
-                    shell32.DragFinish(hdrop)
+                    try:
+                        count = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
+                        for i in range(count):
+                            length = shell32.DragQueryFileW(hdrop, i, None, 0)
+                            if length > 0:
+                                buf = ctypes.create_unicode_buffer(length + 1)
+                                shell32.DragQueryFileW(hdrop, i, ctypes.byref(buf), length + 1)
+                                if buf.value:
+                                    dropped.append(buf.value)
+                    except Exception:
+                        pass
+                    finally:
+                        try:
+                            shell32.DragFinish(hdrop)
+                        except Exception:
+                            pass
+                    # 严禁在 WndProc 回调中重入调用 Tcl/Tk（如 root.after），改为投入消息队列由主循环消费
                     if dropped:
-                        self._root.after(0, lambda paths=dropped: self._on_drop(paths))
+                        self._msg_queue.put(("dropped_files", dropped))
                     return 0
                 return call_wnd_proc(orig_proc, h, msg, wparam, lparam)
 
             self._new_wndproc = WNDPROC(_wndproc)
-            set_wnd_proc(hwnd, GWLP_WNDPROC, ctypes.cast(self._new_wndproc, ctypes.c_void_p))
+            set_wnd_proc(self._hwnd, GWLP_WNDPROC, ctypes.cast(self._new_wndproc, ctypes.c_void_p))
         except Exception:
             # 拖拽增强失败时静默降级，不影响主功能
             self.uninstall()
@@ -176,9 +215,11 @@ class _WindowsDropHook:
         hwnd = self._hwnd
         orig_proc = self._orig_wndproc
         set_wnd_proc = self._set_wnd_proc
+        shell32 = self._shell32
         self._hwnd = 0
         self._orig_wndproc = None
         self._set_wnd_proc = None
+        self._shell32 = None
         if hwnd:
             try:
                 if orig_proc and set_wnd_proc is not None:
@@ -186,7 +227,8 @@ class _WindowsDropHook:
             except Exception:
                 pass
             try:
-                ctypes.windll.shell32.DragAcceptFiles(hwnd, False)
+                if shell32 is not None:
+                    shell32.DragAcceptFiles(hwnd, False)
             except Exception:
                 pass
         self._new_wndproc = None
@@ -266,7 +308,7 @@ class OfficeBatchApp:
 
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close_window)
-        self._drop_hook = _WindowsDropHook(self.root, self._handle_dropped_paths)
+        self._drop_hook = _WindowsDropHook(self.root, self._msg_queue)
         self._drop_hook.install()
         self.root.after(60, self._poll_queue)
 
@@ -500,6 +542,8 @@ class OfficeBatchApp:
         param_box.pack(fill="x", pady=(8, 0))
 
         self.excel_split_params = ttk.Frame(param_box)
+        self.excel_split_info_var = tk.StringVar(value="当前待拆分：未选择（请先添加一个表格文件）")
+        ttk.Label(self.excel_split_params, textvariable=self.excel_split_info_var).pack(anchor="w", pady=(0, 4))
         r1 = ttk.Frame(self.excel_split_params)
         r1.pack(fill="x", pady=2)
         ttk.Label(r1, text="工作表：").pack(side="left")
@@ -547,7 +591,7 @@ class OfficeBatchApp:
         ).pack(anchor="w")
         ttk.Label(
             self.excel_merge_params,
-            text="合并规则：以第一个文件的首行表头为准，表头不一致的文件将自动跳过并在 log.txt 中注明差异列。",
+            text="合并规则：以首个有效文件的首行表头为准，列名集合一致时自动对齐列顺序，缺/多列文件跳过并在 log.txt 记录差异列。",
             style="Hint.TLabel",
         ).pack(anchor="w", pady=(4, 0))
 
@@ -565,7 +609,15 @@ class OfficeBatchApp:
         # 下方：执行栏
         self.excel_bar = self._build_action_bar(self.tab_excel, "开始处理", self._start_excel_task)
 
+    def _reset_bar(self, bar: Optional[dict[str, Any]], msg: str = "就绪：请选择文件 → 确认参数 → 点击开始") -> None:
+        if bar is None or self._is_running:
+            return
+        bar["pbar"].configure(value=0)
+        bar["status_var"].set(msg)
+
     def _on_excel_mode_change(self) -> None:
+        if hasattr(self, "excel_bar"):
+            self._reset_bar(self.excel_bar)
         if self.excel_mode_var.get() == "split":
             self.excel_merge_params.pack_forget()
             self.excel_split_params.pack(fill="x", before=self.excel_out_row)
@@ -580,22 +632,48 @@ class OfficeBatchApp:
             path_obj = Path(p)
             self.excel_tree.insert("", "end", values=(path_obj.name, str(path_obj.parent)))
         self.excel_count_var.set(f"已选 {len(self.excel_files)} 个文件")
+        active_split = self._excel_active_split_file()
+        if active_split:
+            self.excel_split_info_var.set(f"当前待拆分：{Path(active_split).name}")
+        else:
+            self.excel_split_info_var.set("当前待拆分：未选择（请先添加一个表格文件）")
         if self.excel_mode_var.get() == "split":
             self._excel_reload_sheets()
 
     def _excel_add_paths(self, paths: list[str]) -> None:
         exts = SUPPORTED_SPLIT_EXTS if self.excel_mode_var.get() == "split" else SUPPORTED_MERGE_EXTS
+        xlsm_files = _collect_files_from_paths(paths, allowed_exts={".xlsm"})
         files, skipped = _collect_files_with_skipped(paths, allowed_exts=exts)
+        if xlsm_files:
+            sample = "、".join(Path(p).name for p in xlsm_files[:3])
+            suffix = f" 等 {len(xlsm_files)} 个文件" if len(xlsm_files) > 3 else ""
+            messagebox.showwarning(
+                "不支持 .xlsm 宏文件",
+                f"检测到带宏的 .xlsm 文件（{sample}{suffix}）。\n"
+                "本工具不支持 .xlsm 格式，请先在 Excel 中另存为 .xlsx 后再添加。",
+            )
+            skipped = max(0, skipped - len(xlsm_files))
         if not files:
-            messagebox.showinfo("提示", "未找到可处理的 .xlsx / .xls / .csv 文件（不支持 .xlsm）。")
+            if not xlsm_files:
+                messagebox.showinfo("提示", "未找到可处理的 .xlsx / .xls / .csv 文件。")
             return
+        if hasattr(self, "excel_bar"):
+            self._reset_bar(self.excel_bar)
         if self.excel_mode_var.get() == "split":
-            # 按列拆分聚焦单个源文件，若传入多个文件明确告知用户
-            self.excel_files = [files[0]]
+            # 按列拆分聚焦单个源文件：已有不同文件时先确认再替换，多文件时明确告知
+            new_src = files[0]
+            if self.excel_files and self.excel_files[0].lower() != new_src.lower():
+                if not messagebox.askyesno(
+                    "替换当前待拆分文件",
+                    f"当前待拆分文件为：{Path(self.excel_files[0]).name}\n"
+                    f"是否替换为新文件：{Path(new_src).name}？",
+                ):
+                    return
+            self.excel_files = [new_src]
             if len(files) > 1:
                 messagebox.showinfo(
                     "单文件拆分提示",
-                    f"按列拆分一次仅处理单个表格文件，已选用：{Path(files[0]).name}\n"
+                    f"按列拆分一次仅处理单个表格文件，已选用：{Path(new_src).name}\n"
                     f"（其余 {len(files) - 1} 个文件已忽略；如需批量汇总请切换为「多表合并」模式）。",
                 )
         else:
@@ -633,6 +711,8 @@ class OfficeBatchApp:
             if 0 <= idx < len(self.excel_files):
                 self.excel_files.pop(idx)
         self._excel_refresh_tree()
+        if not self.excel_files and hasattr(self, "excel_bar"):
+            self._reset_bar(self.excel_bar)
 
     def _excel_clear(self) -> None:
         self.excel_files.clear()
@@ -641,6 +721,8 @@ class OfficeBatchApp:
         self.excel_key_col_cb["values"] = []
         self.excel_key_col_var.set("")
         self._excel_refresh_tree()
+        if hasattr(self, "excel_bar"):
+            self._reset_bar(self.excel_bar)
 
     def _excel_active_split_file(self) -> Optional[str]:
         if not self.excel_files:
@@ -978,11 +1060,19 @@ class OfficeBatchApp:
             messagebox.showinfo("提示", "未找到 .pdf 文件。")
             return
         if self.pdf_mode_var.get() == "split":
-            self.pdf_files = [files[0]]
+            new_pdf = files[0]
+            if self.pdf_files and self.pdf_files[0].lower() != new_pdf.lower():
+                if not messagebox.askyesno(
+                    "替换当前待拆分 PDF",
+                    f"当前待拆分文件为：{Path(self.pdf_files[0]).name}\n"
+                    f"是否替换为新文件：{Path(new_pdf).name}？",
+                ):
+                    return
+            self.pdf_files = [new_pdf]
             if len(files) > 1:
                 messagebox.showinfo(
                     "单文件拆分提示",
-                    f"PDF 拆分一次仅处理单个文件，已选用：{Path(files[0]).name}\n"
+                    f"PDF 拆分一次仅处理单个文件，已选用：{Path(new_pdf).name}\n"
                     f"（其余 {len(files) - 1} 个文件已忽略；如需批量合并请切换为「PDF 合并」模式）。",
                 )
         else:
@@ -991,6 +1081,8 @@ class OfficeBatchApp:
                 if f.lower() not in existing:
                     self.pdf_files.append(f)
                     existing.add(f.lower())
+        if hasattr(self, "pdf_bar"):
+            self._reset_bar(self.pdf_bar)
         self._pdf_refresh_tree()
         if skipped > 0 and hasattr(self, "pdf_bar") and not self._is_running:
             self.pdf_bar["status_var"].set(f"已添加 PDF（自动跳过 {skipped} 个非 PDF 文件）")
@@ -1039,11 +1131,15 @@ class OfficeBatchApp:
                 removed = self.pdf_files.pop(idx)
                 self.pdf_page_cache.pop(removed, None)
         self._pdf_refresh_tree()
+        if not self.pdf_files and hasattr(self, "pdf_bar"):
+            self._reset_bar(self.pdf_bar)
 
     def _pdf_clear(self) -> None:
         self.pdf_files.clear()
         self.pdf_page_cache.clear()
         self._pdf_refresh_tree()
+        if hasattr(self, "pdf_bar"):
+            self._reset_bar(self.pdf_bar)
 
     def _start_pdf_task(self) -> None:
         mode = self.pdf_mode_var.get()
@@ -1247,6 +1343,12 @@ class OfficeBatchApp:
         self.rename_plan = []
         if hasattr(self, "rename_bar") and not self._is_running:
             self.rename_bar["start_btn"].configure(state="disabled")
+            if self.rename_files:
+                self.rename_count_var.set(f"已选 {len(self.rename_files)} 个文件（参数已变更，请重新点击「预览重命名」）")
+                self._reset_bar(self.rename_bar, msg="参数已变更：请先点击「预览重命名」检查无冲突后再执行")
+            else:
+                self.rename_count_var.set("已选 0 个文件（请点击「预览」后再执行）")
+                self._reset_bar(self.rename_bar)
 
     def _rename_refresh_tree_raw(self) -> None:
         self._invalidate_rename_preview()
@@ -1555,11 +1657,37 @@ class OfficeBatchApp:
         if not files:
             messagebox.showinfo("提示", "未找到支持的图片文件（JPG / PNG / BMP / WebP）。")
             return
-        existing = {p.lower() for p in self.image_files}
+        # 轻量预检图片体积与分辨率头信息，超限图片事前提示用户是否过滤
+        oversized: list[tuple[str, str]] = []
+        valid_files: list[str] = []
         for f in files:
+            issue = inspect_image_limits(f)
+            if issue is not None:
+                oversized.append((f, issue))
+            else:
+                valid_files.append(f)
+        if oversized:
+            preview = "\n".join(f"- {Path(p).name}：{reason}" for p, reason in oversized[:5])
+            if len(oversized) > 5:
+                preview += f"\n... 共 {len(oversized)} 张"
+            keep_oversized = messagebox.askyesno(
+                "检测到超限或损坏图片",
+                f"以下 {len(oversized)} 张图片超出安全上限或已损坏，执行时将被跳过：\n{preview}\n\n"
+                "是否仍将其加入列表？（选「否」将自动剔除）",
+            )
+            to_add = files if keep_oversized else valid_files
+        else:
+            to_add = files
+
+        if not to_add:
+            return
+        existing = {p.lower() for p in self.image_files}
+        for f in to_add:
             if f.lower() not in existing:
                 self.image_files.append(f)
                 existing.add(f.lower())
+        if hasattr(self, "image_bar"):
+            self._reset_bar(self.image_bar)
         self._image_refresh_tree()
         if skipped > 0 and hasattr(self, "image_bar") and not self._is_running:
             self.image_bar["status_var"].set(f"已添加图片（自动跳过 {skipped} 个不支持格式的文件）")
@@ -1586,10 +1714,14 @@ class OfficeBatchApp:
             if 0 <= idx < len(self.image_files):
                 self.image_files.pop(idx)
         self._image_refresh_tree()
+        if not self.image_files and hasattr(self, "image_bar"):
+            self._reset_bar(self.image_bar)
 
     def _image_clear(self) -> None:
         self.image_files.clear()
         self._image_refresh_tree()
+        if hasattr(self, "image_bar"):
+            self._reset_bar(self.image_bar)
 
     def _start_image_task(self) -> None:
         if not self.image_files:
@@ -1743,7 +1875,9 @@ class OfficeBatchApp:
         try:
             while True:
                 kind, payload = self._msg_queue.get_nowait()
-                if kind == "excel_meta":
+                if kind == "dropped_files":
+                    self._handle_dropped_paths(payload)
+                elif kind == "excel_meta":
                     seq, src, sheets, chosen, cols, err = payload
                     if seq != self._excel_meta_seq or src != self._excel_active_split_file():
                         continue
@@ -1886,6 +2020,10 @@ class OfficeBatchApp:
             summary_lines.append(
                 f"• 体积变化：{format_bytes(orig_b)} → {format_bytes(new_b)}（节省 {ratio:.1f}%）"
             )
+            inc_cnt = int(result.get("increased_count", 0))
+            inc_b = int(result.get("increased_bytes", 0))
+            if inc_cnt > 0:
+                summary_lines.append(f"• 体积增大提示：其中 {inc_cnt} 张体积增大（合计 +{format_bytes(inc_b)}）")
         elif self._active_task_kind == "rename":
             if result.get("conflicts"):
                 summary_lines.append(f"• 重名防覆盖：已自动追加序号 {len(result['conflicts'])} 个（详见 log.txt）")

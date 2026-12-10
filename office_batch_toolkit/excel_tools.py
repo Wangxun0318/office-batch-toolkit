@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import os
 from collections import OrderedDict
 from copy import copy
@@ -447,6 +448,12 @@ def split_excel(
             break
 
         safe_key = sanitize_filename_part(group_key, empty_fallback="空白")
+        if len(group_key) > 120:
+            short_hash = hashlib.sha256(group_key.encode("utf-8")).hexdigest()[:6]
+            safe_key = f"{safe_key[:113].rstrip('. ')}_{short_hash}"
+            logger.warn(
+                f"拆分键值过长（原长 {len(group_key)} 字符），文件名片段已截断至 {len(safe_key)} 字符并附加短哈希防撞名：{safe_key}"
+            )
         desired_name = f"{base_stem}_{safe_key}.xlsx"
         target_path, _ = resolve_unique_path(Path(resolved_out_dir) / desired_name, logger=logger)
         out_name = Path(target_path).name

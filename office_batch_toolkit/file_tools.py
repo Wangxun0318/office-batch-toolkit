@@ -18,8 +18,10 @@ from .common import (
     emit_progress,
     ensure_output_dir,
     format_bytes,
+    has_illegal_chars_only,
     has_illegal_filename_chars,
     is_cancelled,
+    is_reserved_filename,
     make_result,
     make_timestamp,
     resolve_unique_path,
@@ -168,8 +170,11 @@ def find_rename_conflicts(
         if new_name.startswith(".") and not Path(src_str).name.startswith("."):
             conflicts[idx] = "新文件名缺少主名（仅剩扩展名）"
             continue
-        if has_illegal_filename_chars(new_name):
-            conflicts[idx] = "新文件名包含非法字符（\\ / : * ? \" < > |）或保留名"
+        if is_reserved_filename(new_name):
+            conflicts[idx] = "与 Windows 系统保留名（CON/PRN/AUX/NUL/COM1–9/LPT1–9）冲突"
+            continue
+        if has_illegal_chars_only(new_name):
+            conflicts[idx] = "新文件名包含非法字符（\\ / : * ? \" < > |）或尾部点/空格"
             continue
 
         # 路径长度与原地模式磁盘已有文件冲突检查
@@ -283,8 +288,14 @@ def apply_rename(
                 emit_progress(progress_cb, idx, total, orig_name)
                 continue
 
-            if has_illegal_filename_chars(new_name):
-                reason = f"目标文件名「{new_name}」包含非法字符或为系统保留名"
+            if is_reserved_filename(new_name):
+                reason = f"目标文件名「{new_name}」与 Windows 系统保留名（CON/PRN/AUX/NUL/COM1–9/LPT1–9）冲突"
+                logger.warn(f"跳过 {orig_name}：{reason}")
+                failed.append((orig_name, reason))
+                emit_progress(progress_cb, idx, total, orig_name)
+                continue
+            if has_illegal_chars_only(new_name):
+                reason = f"目标文件名「{new_name}」包含非法字符或尾部点/空格"
                 logger.warn(f"跳过 {orig_name}：{reason}")
                 failed.append((orig_name, reason))
                 emit_progress(progress_cb, idx, total, orig_name)
@@ -438,8 +449,16 @@ def apply_rename(
                 staged.clear()
                 break
 
-            if has_illegal_filename_chars(new_name):
-                reason = f"目标文件名「{new_name}」包含非法字符或为系统保留名（已整体回滚）"
+            if is_reserved_filename(new_name):
+                reason = f"目标文件名「{new_name}」与 Windows 系统保留名冲突（已整体回滚）"
+                logger.warn(f"阶段 1 中止 {orig_name}：{reason}")
+                failed.append((orig_name, reason))
+                rollback_triggered = True
+                _rollback_all([], staged)
+                staged.clear()
+                break
+            if has_illegal_chars_only(new_name):
+                reason = f"目标文件名「{new_name}」包含非法字符或尾部点/空格（已整体回滚）"
                 logger.warn(f"阶段 1 中止 {orig_name}：{reason}")
                 failed.append((orig_name, reason))
                 rollback_triggered = True
@@ -790,6 +809,29 @@ def _parse_resize_rule(rule: Any, keep_png_alpha_default: bool) -> tuple[str, Op
     raise ValueError("无效的尺寸规则参数。")
 
 
+def inspect_image_limits(src: str | os.PathLike[str]) -> Optional[str]:
+    """轻量预检单张图片是否超过体积/单边/总像素上限（仅读文件头，不解码像素）。超限时返回中文原因，否则返回 None。"""
+    p = Path(src)
+    try:
+        sz = p.stat().st_size
+    except OSError:
+        return "无法读取文件大小"
+    if sz > MAX_IMAGE_FILE_BYTES:
+        return f"体积超限（{format_bytes(sz)} > {MAX_IMAGE_FILE_BYTES // (1024 * 1024)} MB）"
+    try:
+        with Image.open(p) as raw_img:
+            w, h = raw_img.size
+        if max(w, h) > MAX_IMAGE_EDGE:
+            return f"单边超限（{w}×{h} > {MAX_IMAGE_EDGE} px）"
+        if w * h > MAX_IMAGE_PIXELS:
+            return f"总像素超限（{w}×{h}）"
+    except Image.DecompressionBombError:
+        return "像素总数过大（疑似解压炸弹）"
+    except Exception:
+        return "图片文件损坏或无法识别"
+    return None
+
+
 def resize_images(
     src_list: Iterable[str | os.PathLike[str]],
     rule: Any,
@@ -842,6 +884,8 @@ def resize_images(
     ok_count = 0
     orig_bytes = 0
     new_bytes = 0
+    increased_count = 0
+    increased_bytes = 0
     cancelled = False
 
     for idx, src_path in enumerate(src_paths, start=1):
@@ -918,6 +962,9 @@ def resize_images(
             dst_size = Path(target_path).stat().st_size
             orig_bytes += src_size
             new_bytes += dst_size
+            if dst_size > src_size:
+                increased_count += 1
+                increased_bytes += dst_size - src_size
             ok_count += 1
             output_files.append(target_path)
             logger.info(
@@ -936,9 +983,10 @@ def resize_images(
         emit_progress(progress_cb, idx, total, fname)
 
     if ok_count > 0:
-        logger.info(
-            f"图片处理汇总：原总大小 {format_bytes(orig_bytes)} -> 新总大小 {format_bytes(new_bytes)}"
-        )
+        summary_msg = f"图片处理汇总：原总大小 {format_bytes(orig_bytes)} -> 新总大小 {format_bytes(new_bytes)}"
+        if increased_count > 0:
+            summary_msg += f"（其中 {increased_count} 张体积增大，合计 +{format_bytes(increased_bytes)}）"
+        logger.info(summary_msg)
 
     log_file = logger.finish(ok_count, failed, cancelled=cancelled)
     return make_result(
@@ -947,6 +995,8 @@ def resize_images(
         out_dir=resolved_out_dir,
         orig_bytes=orig_bytes,
         new_bytes=new_bytes,
+        increased_count=increased_count,
+        increased_bytes=increased_bytes,
         output_files=output_files,
         cancelled=cancelled,
         log_file=log_file,

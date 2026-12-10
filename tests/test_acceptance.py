@@ -28,12 +28,13 @@ from office_batch_toolkit.file_tools import (
     apply_rename,
     find_rename_conflicts,
     find_rename_warnings,
+    inspect_image_limits,
     plan_rename,
     recover_crashed_renames,
     resize_images,
     undo_rename,
 )
-from office_batch_toolkit.pdf_tools import merge_pdfs, split_pdf
+from office_batch_toolkit.pdf_tools import inspect_pdf, merge_pdfs, split_pdf
 
 
 def _create_blank_pdf(path: Path, num_pages: int, password: str | None = None) -> None:
@@ -881,6 +882,108 @@ class AcceptanceTestSuite(unittest.TestCase):
         self.assertTrue(any("撤销清单写入失败" in r for _, r in res_u["failed"]))
         self.assertTrue((d3 / "doc_renamed.txt").exists())
         self.assertEqual(list(d3.glob(".__rename_journal_*.json")), [])
+
+    # 回归测试：P1-1 AES-128/AES-256 电子发票权限密码 PDF、用户密码加密、损坏/空 PDF；P2-1 无原始堆栈；P2-2 保留名单独文案
+    def test_aes_pdfs_clean_logs_and_reserved_name_message(self) -> None:
+        pdf_dir = self.tmp_root / "aes_pdfs"
+        pdf_dir.mkdir()
+
+        def _make_enc_pdf(name: str, pages: int, user_pw: str, owner_pw: str, algo: str) -> Path:
+            p = pdf_dir / name
+            w = PdfWriter()
+            for _ in range(pages):
+                w.add_blank_page(width=595, height=842)
+            w.encrypt(user_password=user_pw, owner_password=owner_pw, algorithm=algo)
+            with open(p, "wb") as f:
+                w.write(f)
+            w.close()
+            return p
+
+        aes128_owner = _make_enc_pdf("发票_AES128.pdf", 2, "", "owner123", "AES-128")
+        aes256_owner = _make_enc_pdf("回单_AES256.pdf", 3, "", "owner456", "AES-256")
+        aes256_user = _make_enc_pdf("需密码_AES256.pdf", 2, "secret", "owner789", "AES-256")
+        broken_pdf = pdf_dir / "损坏.pdf"
+        broken_pdf.write_bytes(b"not-a-pdf-at-all")
+        empty_pdf = pdf_dir / "空文件.pdf"
+        empty_pdf.write_bytes(b"")
+
+        # 仅权限密码（空打开密码）的 AES-128 / AES-256 均应可读
+        self.assertEqual(inspect_pdf(aes128_owner), (2, None))
+        self.assertEqual(inspect_pdf(aes256_owner), (3, None))
+        # 有打开密码、损坏、空文件均应被识别为不可读
+        self.assertIsNone(inspect_pdf(aes256_user)[0])
+        self.assertIsNone(inspect_pdf(broken_pdf)[0])
+        self.assertIsNone(inspect_pdf(empty_pdf)[0])
+
+        # 混合合并：2 个权限密码 AES 正常合入（共 5 页），3 个异常文件跳过，且 log.txt 不含原始 Traceback
+        out_aes = self.tmp_root / "out_aes"
+        res = merge_pdfs([aes128_owner, aes256_owner, aes256_user, broken_pdf, empty_pdf], out_aes, None)
+        self.assertEqual(res["ok"], 2)
+        self.assertEqual(res["total_pages"], 5)
+        self.assertEqual(len(res["failed"]), 3)
+        log_text = (out_aes / "log.txt").read_text(encoding="utf-8")
+        self.assertNotIn("Traceback (most recent call last):", log_text)
+
+        # P2-2：Windows 保留名应单独提示“Windows 系统保留名”而非“非法字符”
+        rn_dir = self.tmp_root / "reserved_msg"
+        rn_dir.mkdir()
+        f = rn_dir / "sample.txt"
+        f.write_text("x", encoding="utf-8")
+        conflicts_res = find_rename_conflicts([(str(f), "CON.txt")], in_place=False)
+        self.assertIn(0, conflicts_res)
+        self.assertIn("系统保留名", conflicts_res[0])
+        self.assertNotIn("非法字符", conflicts_res[0])
+
+        conflicts_char = find_rename_conflicts([(str(f), "bad*name.txt")], in_place=False)
+        self.assertIn(0, conflicts_char)
+        self.assertIn("非法字符", conflicts_char[0])
+
+    # 回归测试：P3-1 图片头预检、P3-2 体积增大统计、P3-3 超长拆分键哈希防撞名与告警、P3-5 版本资源生成
+    def test_p3_image_precheck_increased_stats_long_split_keys_and_version_info(self) -> None:
+        # 1. P3-1 损坏图/超宽图轻量预检
+        bad_img = self.tmp_root / "bad_header.jpg"
+        bad_img.write_bytes(b"broken")
+        self.assertIsNotNone(inspect_image_limits(bad_img))
+
+        good_img = self.tmp_root / "tiny.png"
+        Image.new("RGB", (64, 64), (10, 20, 30)).save(good_img, format="PNG")
+        self.assertIsNone(inspect_image_limits(good_img))
+
+        # 2. P3-2 小纯色 PNG 转高质量 JPG 体积增大时，返回 increased_count / increased_bytes
+        res_inc = resize_images([good_img], "compress_only", 95, self.tmp_root / "out_inc", None)
+        self.assertEqual(res_inc["ok"], 1)
+        self.assertGreaterEqual(res_inc["increased_count"], 1)
+        self.assertGreater(res_inc["increased_bytes"], 0)
+
+        # 3. P3-3 两个前 130 字符完全相同的超长拆分键：生成 2 个不撞名文件且日志记录截断告警
+        long_prefix = "甲" * 130
+        k1 = long_prefix + "_分支A"
+        k2 = long_prefix + "_分支B"
+        long_xlsx = self.tmp_root / "long_keys.xlsx"
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["键", "值"])
+        ws.append([k1, 1])
+        ws.append([k2, 2])
+        wb.save(long_xlsx)
+        wb.close()
+
+        out_long = self.tmp_root / "out_long"
+        res_long = split_excel(long_xlsx, None, "键", out_long, None)
+        self.assertEqual(res_long["ok"], 2)
+        out_names = [Path(p).name for p in res_long["output_files"]]
+        self.assertEqual(len(set(out_names)), 2)
+        self.assertFalse(any(n.endswith("_2.xlsx") for n in out_names))
+        log_long = (out_long / "log.txt").read_text(encoding="utf-8")
+        self.assertIn("拆分键值过长", log_long)
+
+        # 4. P3-5 生成 Windows 版本资源文件，包含当前 __version__
+        from docs.generate_version_info import generate_version_info
+        from office_batch_toolkit import __version__
+
+        ver_file = generate_version_info(self.tmp_root / "version_info.txt")
+        ver_text = ver_file.read_text(encoding="utf-8")
+        self.assertIn(f"StringStruct('ProductVersion', '{__version__}')", ver_text)
 
 
 if __name__ == "__main__":
